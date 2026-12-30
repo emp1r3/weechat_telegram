@@ -34,6 +34,10 @@ with or without the leading '#'.
 opens it with xdg-open when a graphical display is available; otherwise it
 prints the saved path. WeeChat itself cannot render images inline.
 
+Replies show the original message inline, for example:
+`#150 ↳#100 (you: "dinner at 8?") sure`. If the original was deleted or cannot
+be fetched, only `↳#100` is shown.
+
 Read receipts: when someone reads your messages, the chat shows
 `[read up to #123]`. Incoming messages in the current buffer are marked read
 automatically when the buffer is active.
@@ -56,7 +60,7 @@ from telethon.tl.types import PeerUser
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.7"
+SCRIPT_VERSION = "0.8"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
@@ -98,6 +102,9 @@ pending_code_hash = None
 me_id = None
 own_echoes = {}            # (chat_id, message_id) -> time, avoids duplicate echoes
 recent_deletes = {}        # (chat_id, message_id) -> time, avoids duplicate notices
+message_cache = {}         # chat_id -> {message_id: (out, author, summary) or None}
+MESSAGE_CACHE_LIMIT = 500
+REPLY_QUOTE_LIMIT = 60
 
 
 # ---- main-thread helpers ----
@@ -224,27 +231,107 @@ def parse_message_id(value):
     return int(value) if value.isdigit() else None
 
 
-async def format_message(message, reply_to=None):
+def message_body(message):
     marker = media_marker(message)
     text = (message.message or "").replace("\n", " ⏎ ").strip()
-    body = ("%s %s" % (marker, text)).strip() if marker else text
+    return ("%s %s" % (marker, text)).strip() if marker else text
+
+
+def shorten(text, limit=REPLY_QUOTE_LIMIT):
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+async def message_author(message):
+    if message.out:
+        return None
+    try:
+        sender = await message.get_sender()
+    except Exception:
+        sender = None
+    return entity_name(sender) if sender is not None else None
+
+
+def cache_put(chat_id, message_id, entry):
+    if chat_id is None or message_id is None:
+        return
+    cache = message_cache.setdefault(chat_id, {})
+    cache[message_id] = entry
+    if len(cache) > MESSAGE_CACHE_LIMIT:
+        for old_key in list(cache)[: len(cache) - MESSAGE_CACHE_LIMIT]:
+            cache.pop(old_key, None)
+
+
+async def cache_message(chat_id, message):
+    if chat_id is None or message is None or getattr(message, "id", None) is None:
+        return None
+    body = message_body(message)
+    author = await message_author(message)
+    entry = (bool(message.out), author, shorten(body))
+    cache_put(chat_id, message.id, entry)
+    return entry
+
+
+def forget_cached(chat_id, message_id):
+    cache = message_cache.get(chat_id)
+    if cache is not None:
+        cache.pop(message_id, None)
+
+
+def format_reference(reply_id, entry):
+    if entry is None:
+        return "↳#%s " % reply_id
+    out, author, summary = entry
+    label = "you" if out else (author or "them")
+    if summary:
+        return '↳#%s (%s: "%s") ' % (reply_id, label, summary)
+    return "↳#%s (%s) " % (reply_id, label)
+
+
+async def reply_reference(chat_id, reply_id):
+    cache = message_cache.get(chat_id) or {}
+    if reply_id in cache:
+        entry = cache[reply_id]
+    else:
+        entry = None
+        if chat_id is not None:
+            try:
+                target = await client.get_messages(chat_id, ids=reply_id)
+            except Exception:
+                target = None
+            if isinstance(target, (list, tuple)):
+                target = next((item for item in target if item is not None), None)
+            if target is not None:
+                entry = await cache_message(chat_id, target)
+            else:
+                cache_put(chat_id, reply_id, None)
+    return format_reference(reply_id, entry)
+
+
+async def format_message(message, chat_id=None, reply_to=None):
+    if chat_id is None:
+        chat_id = getattr(message, "chat_id", None)
+    body = message_body(message)
     if not body:
         return ""
 
-    reply_id = message.reply_to_msg_id or reply_to
-    prefix = ""
-    if message.out:
+    entry = await cache_message(chat_id, message)
+    out, author, _ = entry if entry is not None else (bool(message.out), None, "")
+    if out:
         prefix = "me: "
-    elif not getattr(message, "post", False) and not isinstance(message.peer_id, PeerUser):
-        try:
-            sender = await message.get_sender()
-        except Exception:
-            sender = None
-        if sender is not None:
-            prefix = entity_name(sender) + ": "
+    elif (
+        not getattr(message, "post", False)
+        and not isinstance(message.peer_id, PeerUser)
+        and author
+    ):
+        prefix = author + ": "
+    else:
+        prefix = ""
 
+    reply_id = message.reply_to_msg_id or reply_to
+    reply = await reply_reference(chat_id, reply_id) if reply_id else ""
     msg_id = "#%d " % message.id if message.id is not None else ""
-    reply = "↳#%s " % reply_id if reply_id else ""
     return msg_id + reply + prefix + body
 
 
@@ -353,7 +440,7 @@ async def send_message(chat_id, text, reply_to=None):
                 show_line,
                 chat_id,
                 None,
-                await format_message(message, reply_to),
+                await format_message(message, chat_id, reply_to),
                 int(time.time()),
                 "telegram,self_msg,no_highlight",
             )
@@ -369,7 +456,7 @@ async def send_photo(chat_id, path):
                 show_line,
                 chat_id,
                 None,
-                await format_message(message),
+                await format_message(message, chat_id),
                 int(time.time()),
                 "telegram,self_msg,no_highlight",
             )
@@ -380,6 +467,7 @@ async def send_photo(chat_id, path):
 async def delete_message(chat_id, message_id):
     try:
         await client.delete_messages(chat_id, [message_id])
+        forget_cached(chat_id, message_id)
         if claim_delete(chat_id, message_id):
             post(
                 show_line,
@@ -412,9 +500,32 @@ async def download_attachment(chat_id, message_id, media_dir, launch):
 async def load_history(chat_id, limit):
     try:
         messages = [m async for m in client.iter_messages(chat_id, limit=limit)]
+        ordered = list(reversed(messages))
+        for message in ordered:
+            await cache_message(chat_id, message)
+        cache = message_cache.get(chat_id) or {}
+        missing = sorted({
+            message.reply_to_msg_id
+            for message in ordered
+            if message.reply_to_msg_id and message.reply_to_msg_id not in cache
+        })
+        if missing:
+            try:
+                fetched = await client.get_messages(chat_id, ids=missing)
+            except Exception:
+                fetched = []
+            if not isinstance(fetched, (list, tuple)):
+                fetched = [fetched] if fetched else []
+            for target in fetched:
+                if target is not None:
+                    await cache_message(chat_id, target)
+            cache = message_cache.get(chat_id) or {}
+            for message_id in missing:
+                if message_id not in cache:
+                    cache_put(chat_id, message_id, None)
         lines = []
-        for message in reversed(messages):
-            line = await format_message(message)
+        for message in ordered:
+            line = await format_message(message, chat_id)
             if line:
                 lines.append((unix_time(message.date), line))
         post(show_history, chat_id, lines)
@@ -428,7 +539,7 @@ async def handle_message(event, edit=False):
         chat_id = event.chat_id
         if message.out and not edit and not remember_own(chat_id, message.id):
             return
-        line = await format_message(message)
+        line = await format_message(message, chat_id)
         if not line:
             return
         try:
@@ -489,6 +600,8 @@ async def handle_delete(event):
         ]
         if not ids:
             return
+        for message_id in ids:
+            forget_cached(event.chat_id, message_id)
         text = " ".join("#%d" % message_id for message_id in ids)
         post(
             show_line,
