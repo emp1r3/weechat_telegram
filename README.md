@@ -17,21 +17,34 @@ sudo apt install weechat weechat-python python3-telethon
 ## Install
 
 Get API credentials from [my.telegram.org](https://my.telegram.org/apps),
-then clone and link the script for manual loading:
+then clone the script:
 
 ```bash
 git clone https://github.com/emp1r3/weechat_telegram.git
 mkdir -p ~/.local/share/weechat/python
+```
+
+For **manual loading**, link it into the Python script directory:
+
+```bash
 ln -sfn "$PWD/weechat_telegram/telegram.py" ~/.local/share/weechat/python/telegram.py
 ```
 
-In WeeChat, load it with:
+Then load it in WeeChat with:
 
 ```text
 /script load telegram.py
 ```
 
-Unload or reload with `/script unload telegram` and `/script reload telegram`.
+To **load automatically on WeeChat startup** instead, link it into `autoload`:
+
+```bash
+mkdir -p ~/.local/share/weechat/python/autoload
+ln -sfn "$PWD/weechat_telegram/telegram.py" ~/.local/share/weechat/python/autoload/telegram.py
+```
+
+Use either the manual link or the autoload link. Unload or reload with
+`/script unload telegram` and `/script reload telegram`.
 
 ## Configure
 
