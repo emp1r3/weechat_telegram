@@ -18,7 +18,7 @@ Everyday use:
     /tg open <id|title>
     /tg reply <message-id> <text>
     /tg delete <message-id>
-    /tg photo <local-file>
+    /tg file <local-file>
     /tg view <message-id>
     /tg status
     /tg reconnect
@@ -29,7 +29,7 @@ with or without the leading '#'.
 
 `/tg delete` removes the message for everyone (in groups you need permission).
 
-`/tg photo` sends a local image as a photo (other files are sent as documents).
+`/tg file` sends a local file (images as photos, other files are sent as documents).
 `/tg view` downloads the attachment of message #id to the media directory and
 opens it with xdg-open when a graphical display is available; otherwise it
 prints the saved path. WeeChat itself cannot render images inline.
@@ -75,7 +75,7 @@ DEFAULTS = {
 
 COMMAND_USAGE = (
     "login [phone] | code <code> | password <pw> | list [filter] | "
-    "open <id|title> | reply <id> <text> | delete <id> | photo <path> | "
+    "open <id|title> | reply <id> <text> | delete <id> | file <path> | "
     "view <id> | status | reconnect"
 )
 
@@ -448,7 +448,7 @@ async def send_message(chat_id, text, reply_to=None):
         post(notify, "send failed: %s" % exc)
 
 
-async def send_photo(chat_id, path):
+async def send_file(chat_id, path):
     try:
         message = await client.send_file(chat_id, path)
         if remember_own(chat_id, message.id):
@@ -885,19 +885,19 @@ def command_delete(arg, buffer):
     schedule(delete_message(chat_id, message_id))
 
 
-def command_photo(arg, buffer):
+def command_file(arg, buffer):
     chat_id = buffer_chats.get(buffer)
     if chat_id is None:
         notify("not in a telegram buffer", buffer)
         return
     if not arg:
-        notify("usage: /tg photo <local file>", buffer)
+        notify("usage: /tg file <local file>", buffer)
         return
     path = os.path.expanduser(arg)
     if not os.path.isfile(path):
         notify("no such file: %s" % path, buffer)
         return
-    schedule(send_photo(chat_id, path))
+    schedule(send_file(chat_id, path))
 
 
 def command_view(arg, buffer, launch=True):
@@ -948,8 +948,8 @@ def command_cb(data, buffer, args):
         command_reply(arg, buffer)
     elif sub == "delete":
         command_delete(arg, buffer)
-    elif sub == "photo":
-        command_photo(arg, buffer)
+    elif sub == "file":
+        command_file(arg, buffer)
     elif sub == "view":
         command_view(arg, buffer)
     elif sub in ("get", "download"):
@@ -1047,12 +1047,12 @@ def init():
         "list: list chats (optional filter); open: open chat buffer (loads history)\n"
         "reply: reply to message #id in current chat buffer\n"
         "delete: delete message #id for everyone (needs permission in groups)\n"
-        "photo: send local image as photo (other files as documents)\n"
+        "file: send local file (images as photos, other files as documents)\n"
         "view: download attachment of message #id and open it; get/download: save only\n"
         "read receipts: sent messages show [read up to #id] when the other side reads them\n"
         "status: show connection status; reconnect: disconnect and reconnect",
         "login || code || password || list || open %(telegram_chats) || reply || "
-        "delete || photo || view || get || download || status || reconnect",
+        "delete || file || view || get || download || status || reconnect",
         "command_cb",
         "",
     )
