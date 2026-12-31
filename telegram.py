@@ -1039,6 +1039,33 @@ def format_user_info(
     phone = getattr(user, "phone", None)
     lines.append("Phone: %s" % (phone or "not available"))
 
+    settings = getattr(full, "settings", None) if full is not None else None
+    phone_country = getattr(settings, "phone_country", None)
+    lines.append("Phone country: %s" % (phone_country or "not available"))
+    business = (
+        getattr(full, "business_location", None)
+        if full is not None
+        else None
+    )
+    location_parts = []
+    if business is not None:
+        address = getattr(business, "address", None)
+        if address:
+            location_parts.append(address)
+        geo = getattr(business, "geo_point", None)
+        if geo is not None:
+            lat = getattr(geo, "lat", None)
+            long = getattr(geo, "long", None)
+            if lat is not None and long is not None:
+                coords = "%s, %s" % (lat, long)
+                radius = getattr(geo, "accuracy_radius", None)
+                if radius:
+                    coords += " ±%sm" % radius
+                location_parts.append("(%s)" % coords)
+    lines.append(
+        "Location: " + (" ".join(location_parts) if location_parts else "not available")
+    )
+
     flags = []
     for attr, label in (
         ("contact", "contact"),
