@@ -88,10 +88,9 @@ and all other files as documents.
 
 Forum groups have a parent group buffer plus separate buffers for each topic
 below it. The parent buffer is not a message target. Topic ids in `/tg list` and
-completion look like `<group-id>/<topic-id>` (for example `-1001234567890/42`);
-open them with `/tg open <group-id>/<topic-id>` or `/tg open Group / Topic`.
-Messages, history, replies, files and deletes apply to the topic buffer you are
-in; General is topic `1`.
+completion look like `<group-id>/<topic-id>` or `Group / Topic`. Open them with
+`/tg open <group-id>/<topic-id>` or `/tg open Group / Topic` or all of them with
+`/tg open Group`.
 
 ## Links
 
