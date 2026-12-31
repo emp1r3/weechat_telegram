@@ -16,7 +16,7 @@ Everyday use:
 
     /tg list [filter]
     /tg open <id|title>
-    /tg user <@username>
+    /tg user <@username> [photo|media]
     /tg reply <message-id> <text>
     /tg delete <message-id>
     /tg file <local-file>
@@ -99,7 +99,7 @@ DEFAULTS = {
 
 COMMAND_USAGE = (
     "login [phone] | code <code> | password <pw> | list [filter] | "
-    "open <id|title> | user <@username> | reply <id> <text> | "
+    "open <id|title> | user <@username> [photo|media] | reply <id> <text> | "
     "delete <id> | file <path> | view <id> | status | reconnect"
 )
 
@@ -1193,47 +1193,87 @@ async def fetch_common_chats(user):
     return chats
 
 
-async def lookup_user(username, buffer):
+async def resolve_user(username, buffer):
     try:
         user = await client.get_entity(username)
-        if not isinstance(user, User):
-            post(notify, "@%s is not a user" % username, buffer)
-            return
-        full = None
-        full_error = None
-        try:
-            result = await client(GetFullUserRequest(user))
-            full = getattr(result, "full_user", result)
-        except Exception as exc:
-            full_error = str(exc)
-        common_chats = None
-        common_error = None
-        try:
-            common_chats = await fetch_common_chats(user)
-        except Exception as exc:
-            common_error = str(exc)
-        post(
-            show_user_info,
-            buffer,
-            format_user_info(
-                user,
-                full,
-                common_chats,
-                username=username,
-                full_error=full_error,
-                common_error=common_error,
-            ),
-        )
     except errors.FloodWaitError as exc:
         post(notify, "flood wait: retry in %d seconds" % exc.seconds, buffer)
+        return None
     except errors.UsernameNotOccupiedError:
         post(notify, "user not found: @%s" % username, buffer)
+        return None
     except errors.UsernameInvalidError:
         post(notify, "invalid username: @%s" % username, buffer)
+        return None
     except ValueError:
         post(notify, "user not found: @%s" % username, buffer)
+        return None
     except Exception as exc:
         post(notify, "user lookup failed: %s" % exc, buffer)
+        return None
+    if not isinstance(user, User):
+        post(notify, "@%s is not a user" % username, buffer)
+        return None
+    return user
+
+
+async def lookup_user(username, buffer):
+    user = await resolve_user(username, buffer)
+    if user is None:
+        return
+    full = None
+    full_error = None
+    try:
+        result = await client(GetFullUserRequest(user))
+        full = getattr(result, "full_user", result)
+    except Exception as exc:
+        full_error = str(exc)
+    common_chats = None
+    common_error = None
+    try:
+        common_chats = await fetch_common_chats(user)
+    except Exception as exc:
+        common_error = str(exc)
+    post(
+        show_user_info,
+        buffer,
+        format_user_info(
+            user,
+            full,
+            common_chats,
+            username=username,
+            full_error=full_error,
+            common_error=common_error,
+        ),
+    )
+
+
+async def view_user_media(username, media_dir, buffer, all_photos):
+    user = await resolve_user(username, buffer)
+    if user is None:
+        return
+    try:
+        directory = os.path.join(media_dir, "profile_%s" % user.id)
+        os.makedirs(directory, exist_ok=True)
+        if all_photos:
+            photos = client.iter_profile_photos(user)
+        else:
+            photos = client.iter_profile_photos(user, limit=1)
+        paths = []
+        async for photo in photos:
+            photo_id = getattr(photo, "id", None) or len(paths) + 1
+            path = os.path.join(
+                directory, "profile_%s_%s.jpg" % (user.id, photo_id)
+            )
+            downloaded = await client.download_media(photo, file=path)
+            if downloaded:
+                paths.append(os.path.abspath(downloaded))
+        if not paths:
+            post(notify, "no profile photos found for @%s" % username, buffer)
+            return
+        post(show_user_media, buffer, username, paths)
+    except Exception as exc:
+        post(notify, "profile media download failed: %s" % exc, buffer)
 
 
 async def connect_client(api_id, api_hash, session):
@@ -1374,16 +1414,13 @@ def show_line(chat_key, title, line, timestamp, tags):
         mark_read(chat_key)
 
 
-def media_ready(path, launch):
-    notify("saved %s" % path)
-    if not launch:
-        return
+def open_media(path, buffer=""):
     if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-        notify("no graphical display -- open the file above manually")
+        notify("no graphical display -- open the file above manually", buffer)
         return
     opener = shutil.which("xdg-open")
     if not opener:
-        notify("xdg-open not found -- open the file above manually")
+        notify("xdg-open not found -- open the file above manually", buffer)
         return
     try:
         subprocess.Popen(
@@ -1393,7 +1430,23 @@ def media_ready(path, launch):
             start_new_session=True,
         )
     except Exception as exc:
-        notify("open failed: %s" % exc)
+        notify("open failed: %s" % exc, buffer)
+
+
+def media_ready(path, launch, buffer=""):
+    notify("saved %s" % path, buffer)
+    if launch:
+        open_media(path, buffer)
+
+
+def show_user_media(buffer, username, paths):
+    notify(
+        "Profile photos for @%s: %d" % (username, len(paths)),
+        buffer,
+    )
+    for path in paths:
+        notify("saved %s" % path, buffer)
+    open_media(paths[0], buffer)
 
 
 def show_history(chat_key, lines):
@@ -1422,14 +1475,29 @@ def normalize_username(value):
 
 
 def command_user(arg, buffer=""):
-    username = normalize_username(arg)
-    if not username:
-        notify("usage: /tg user <@username>", buffer)
+    parts = arg.strip().split()
+    username = normalize_username(parts[0]) if parts else ""
+    mode = parts[1].lower() if len(parts) > 1 else ""
+    if not username or mode not in ("", "photo", "media", "photos"):
+        notify("usage: /tg user <@username> [photo|media]", buffer)
         return
     if worker is None or not worker.is_alive():
         notify("not connected (use /tg login or /tg reconnect)", buffer)
         return
-    schedule(lookup_user(username, buffer))
+    if mode:
+        media_dir = os.path.expanduser(
+            option("media_dir").strip() or DEFAULTS["media_dir"]
+        )
+        schedule(
+            view_user_media(
+                username,
+                media_dir,
+                buffer,
+                all_photos=mode in ("media", "photos"),
+            )
+        )
+    else:
+        schedule(lookup_user(username, buffer))
 
 
 def input_cb(data, buffer, input_data):
@@ -1765,6 +1833,7 @@ def init():
         "code: submit login code; password: submit 2FA password\n"
         "list: list chats (optional filter); open: open chat buffer (loads history)\n"
         "user: look up a user by @username (usernames, bio, common groups, flags)\n"
+        "  add photo to open the current profile photo, or media for all profile photos\n"
         "reply: reply to message #id in current chat buffer\n"
         "delete: delete message #id for everyone (needs permission in groups)\n"
         "file: send local file (images as photos, other files as documents)\n"
