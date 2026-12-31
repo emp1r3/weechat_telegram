@@ -46,6 +46,9 @@ automatically when the buffer is active.
 
 New Telegram chat buffers are inserted after the last Telegram buffer, below
 the `telegram` root buffer (like IRC channels below their server buffer).
+Forum groups show a parent group buffer plus one buffer per topic; `/tg list`
+and completion use ids like `-1001234567890/42` for topics, and topic 1 is
+General. The parent forum buffer lists topics but is not a message target.
 """
 
 import asyncio
@@ -58,11 +61,18 @@ import time
 
 import weechat
 from telethon import TelegramClient, errors, events
-from telethon.tl.types import PeerUser
+from telethon.tl.functions.channels import GetForumTopicsRequest
+from telethon.tl.functions.messages import SendMessageRequest
+from telethon.tl.types import (
+    InputReplyToMessage,
+    MessageActionTopicCreate,
+    MessageActionTopicEdit,
+    PeerUser,
+)
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.8"
+SCRIPT_VERSION = "0.9"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
@@ -85,11 +95,14 @@ COMMAND_USAGE = (
 ui_queue = queue.Queue()
 
 # Main-thread state.
-chats = {}                 # chat_id -> title, in dialog order
+chats = {}                 # chat/topic key -> title, in dialog order
 chat_order = []
-buffers = {}               # chat_id -> WeeChat buffer pointer
-buffer_chats = {}          # WeeChat buffer pointer -> chat_id
-history_loaded = set()     # chat ids whose recent history was requested
+buffers = {}               # chat/topic key -> WeeChat buffer pointer
+buffer_chats = {}          # WeeChat buffer pointer -> chat/topic key
+history_loaded = set()     # chat/topic keys whose recent history was requested
+forum_chat_ids = set()     # forum group chat ids
+main_forum_topics = {}     # forum chat_id -> {topic_id: title}
+main_topics_loaded = set() # forum chat ids whose topic list is loaded
 last_buffer = None
 root_buffer = None         # "telegram" root buffer, parent of chat buffers
 
@@ -102,6 +115,11 @@ status = "offline"
 pending_phone = None
 pending_code_hash = None
 me_id = None
+worker_chat_titles = {}    # chat_id -> title
+worker_forum_chats = set()
+worker_forum_topics = {}   # forum chat_id -> {topic_id: title}
+worker_topics_loaded = set()
+worker_topics_loading = set()
 own_echoes = {}            # (chat_id, message_id) -> time, avoids duplicate echoes
 recent_deletes = {}        # (chat_id, message_id) -> time, avoids duplicate notices
 message_cache = {}         # chat_id -> {message_id: (out, author, summary) or None}
@@ -110,6 +128,20 @@ REPLY_QUOTE_LIMIT = 60
 
 
 # ---- main-thread helpers ----
+
+def base_chat_id(key):
+    return key[0] if isinstance(key, tuple) else key
+
+
+def topic_id_of(key):
+    return key[1] if isinstance(key, tuple) else None
+
+
+def key_label(key):
+    if isinstance(key, tuple):
+        return "%s/%s" % key
+    return str(key)
+
 
 def option(name):
     if not weechat.config_is_set_plugin(name):
@@ -255,6 +287,76 @@ async def message_author(message):
     return entity_name(sender) if sender is not None else None
 
 
+def topic_id_for_message(chat_id, message):
+    topics = worker_forum_topics.get(chat_id) or {}
+    reply = getattr(message, "reply_to", None)
+    if reply is not None:
+        top_id = getattr(reply, "reply_to_top_id", None)
+        if top_id:
+            return top_id
+        reply_id = getattr(reply, "reply_to_msg_id", None)
+        if reply_id is not None:
+            if reply_id in topics or getattr(reply, "forum_topic", False):
+                return reply_id
+            return 1
+    reply_id = getattr(message, "reply_to_msg_id", None)
+    if reply_id in topics:
+        return reply_id
+    return 1
+
+
+def message_reply_id(message, topic_id=None):
+    reply = getattr(message, "reply_to", None)
+    if reply is not None:
+        reply_id = getattr(reply, "reply_to_msg_id", None)
+        top_id = getattr(reply, "reply_to_top_id", None)
+        if topic_id not in (None, 1) and reply_id == topic_id and top_id in (None, topic_id):
+            return None
+        if topic_id == 1 and getattr(reply, "forum_topic", False) and reply_id == 1:
+            return None
+        return reply_id
+    reply_id = getattr(message, "reply_to_msg_id", None)
+    if topic_id not in (None, 1) and reply_id == topic_id:
+        return None
+    return reply_id
+
+
+def conversation_title(chat_id, topic_id=None, chat=None):
+    title = worker_chat_titles.get(chat_id)
+    if not title:
+        title = chat_title(chat_id, chat) or str(chat_id)
+    if topic_id is None:
+        return title
+    topic = (worker_forum_topics.get(chat_id) or {}).get(topic_id)
+    if not topic:
+        topic = "General" if topic_id == 1 else "Topic %d" % topic_id
+    return "%s / %s" % (title, topic)
+
+
+def handle_topic_action(chat_id, message):
+    action = getattr(message, "action", None)
+    if isinstance(action, MessageActionTopicCreate):
+        topics = dict(worker_forum_topics.get(chat_id) or {})
+        topics.setdefault(1, "General")
+        topics[message.id] = getattr(action, "title", None) or "Topic %d" % message.id
+        worker_forum_topics[chat_id] = topics
+        post(apply_forum_topics, chat_id, topics)
+        return True
+    if isinstance(action, MessageActionTopicEdit):
+        title = getattr(action, "title", None)
+        if title:
+            topics = dict(worker_forum_topics.get(chat_id) or {})
+            topics.setdefault(1, "General")
+            topic_id = topic_id_for_message(chat_id, message)
+            if topic_id == 1 and message.id != 1 and message.id in topics:
+                topic_id = message.id
+            topics[topic_id] = title
+            worker_forum_topics[chat_id] = topics
+            post(apply_forum_topics, chat_id, topics)
+        return True
+    return False
+
+
 def cache_put(chat_id, message_id, entry):
     if chat_id is None or message_id is None:
         return
@@ -291,34 +393,34 @@ def format_reference(reply_id, entry):
     return "↳#%s (%s) " % (reply_id, label)
 
 
-async def reply_reference(chat_id, reply_id):
-    cache = message_cache.get(chat_id) or {}
+async def reply_reference(chat_key, reply_id):
+    cache = message_cache.get(chat_key) or {}
     if reply_id in cache:
         entry = cache[reply_id]
     else:
         entry = None
-        if chat_id is not None:
-            try:
-                target = await client.get_messages(chat_id, ids=reply_id)
-            except Exception:
-                target = None
-            if isinstance(target, (list, tuple)):
-                target = next((item for item in target if item is not None), None)
-            if target is not None:
-                entry = await cache_message(chat_id, target)
-            else:
-                cache_put(chat_id, reply_id, None)
+        chat_id = base_chat_id(chat_key)
+        try:
+            target = await client.get_messages(chat_id, ids=reply_id)
+        except Exception:
+            target = None
+        if isinstance(target, (list, tuple)):
+            target = next((item for item in target if item is not None), None)
+        if target is not None:
+            entry = await cache_message(chat_key, target)
+        else:
+            cache_put(chat_key, reply_id, None)
     return format_reference(reply_id, entry)
 
 
-async def format_message(message, chat_id=None, reply_to=None):
-    if chat_id is None:
-        chat_id = getattr(message, "chat_id", None)
+async def format_message(message, chat_key=None, reply_to=None):
+    if chat_key is None:
+        chat_key = getattr(message, "chat_id", None)
     body = message_body(message)
     if not body:
         return ""
 
-    entry = await cache_message(chat_id, message)
+    entry = await cache_message(chat_key, message)
     out, author, _ = entry if entry is not None else (bool(message.out), None, "")
     if out:
         prefix = "me: "
@@ -331,20 +433,73 @@ async def format_message(message, chat_id=None, reply_to=None):
     else:
         prefix = ""
 
-    reply_id = message.reply_to_msg_id or reply_to
-    reply = await reply_reference(chat_id, reply_id) if reply_id else ""
+    reply_id = message_reply_id(message, topic_id_of(chat_key)) or reply_to
+    reply = await reply_reference(chat_key, reply_id) if reply_id else ""
     msg_id = "#%d " % message.id if message.id is not None else ""
     return msg_id + reply + prefix + body
 
 
-def apply_dialogs(items):
-    global chats, chat_order
+def apply_dialogs(items, forum_ids=None):
+    global chats, chat_order, forum_chat_ids
     chats = dict(items)
     chat_order = [chat_id for chat_id, _ in items]
+    forum_chat_ids = set(forum_ids or ())
+    main_forum_topics.clear()
+    main_topics_loaded.clear()
+
+
+def mark_forum(chat_id):
+    forum_chat_ids.add(chat_id)
+
+
+def apply_forum_topics(chat_id, topics):
+    group_title = chats.get(chat_id) or str(chat_id)
+    ordered = {}
+    if 1 in topics:
+        ordered[1] = topics[1]
+    for topic_id in sorted(tid for tid in topics if tid != 1):
+        ordered[topic_id] = topics[topic_id]
+
+    for old_key in [
+        key for key in chat_order
+        if isinstance(key, tuple) and key[0] == chat_id
+    ]:
+        chat_order.remove(old_key)
+        chats.pop(old_key, None)
+    if chat_id in chat_order:
+        insert_at = chat_order.index(chat_id) + 1
+    else:
+        insert_at = len(chat_order)
+    for topic_id, topic_title in ordered.items():
+        key = (chat_id, topic_id)
+        chats[key] = "%s / %s" % (group_title, topic_title)
+        chat_order.insert(insert_at, key)
+        insert_at += 1
+    main_forum_topics[chat_id] = ordered
+    main_topics_loaded.add(chat_id)
+
+    for key, buffer in list(buffers.items()):
+        if isinstance(key, tuple) and key[0] == chat_id and buffer:
+            title = chats.get(key)
+            if title:
+                weechat.buffer_set(buffer, "short_name", title)
+                weechat.buffer_set(buffer, "title", "Telegram: %s" % title)
+    parent = buffers.get(chat_id)
+    if parent:
+        for key in ordered:
+            topic_key = (chat_id, key)
+            ensure_buffer(topic_key, chats.get(topic_key))
+        line = "[telegram] forum topics: " + ", ".join(
+            "%s (#%d)" % (title, topic_id)
+            for topic_id, title in ordered.items()
+        )
+        weechat.prnt(parent, line)
 
 
 async def load_dialogs():
+    global worker_chat_titles, worker_forum_chats
     items = []
+    forum_ids = []
     async for dialog in client.iter_dialogs():
         title = (
             "Saved Messages"
@@ -352,7 +507,80 @@ async def load_dialogs():
             else (dialog.name or str(dialog.id))
         )
         items.append((dialog.id, title))
-    post(apply_dialogs, items)
+        entity = getattr(dialog, "entity", None)
+        if getattr(entity, "forum", False) or getattr(dialog, "forum", False):
+            forum_ids.append(dialog.id)
+    worker_chat_titles = dict(items)
+    worker_forum_chats = set(forum_ids)
+    worker_forum_topics.clear()
+    worker_topics_loaded.clear()
+    post(apply_dialogs, items, forum_ids)
+    for chat_id in forum_ids:
+        ensure_topics_loaded(chat_id)
+
+
+async def fetch_forum_topics(chat_id):
+    topics = {}
+    offset_date = 0
+    offset_id = 0
+    offset_topic = 0
+    while True:
+        result = await client(GetForumTopicsRequest(
+            channel=chat_id,
+            offset_date=offset_date,
+            offset_id=offset_id,
+            offset_topic=offset_topic,
+            limit=100,
+        ))
+        page = list(getattr(result, "topics", None) or [])
+        for topic in page:
+            topic_id = getattr(topic, "id", None)
+            title = getattr(topic, "title", None)
+            if topic_id is not None:
+                topics[topic_id] = title or (
+                    "General" if topic_id == 1 else "Topic %d" % topic_id
+                )
+        if len(page) < 100:
+            break
+        last = page[-1]
+        next_topic = getattr(last, "id", None)
+        if next_topic is None or next_topic == offset_topic:
+            break
+        offset_topic = next_topic
+        offset_id = getattr(last, "top_message", 0) or 0
+        offset_date = getattr(last, "date", 0) or 0
+    topics.setdefault(1, "General")
+    ordered = {}
+    if 1 in topics:
+        ordered[1] = topics[1]
+    for topic_id in sorted(tid for tid in topics if tid != 1):
+        ordered[topic_id] = topics[topic_id]
+    return ordered
+
+
+async def load_forum_topics(chat_id):
+    if chat_id in worker_topics_loading:
+        return
+    worker_topics_loading.add(chat_id)
+    try:
+        topics = await fetch_forum_topics(chat_id)
+        worker_forum_topics[chat_id] = topics
+        worker_topics_loaded.add(chat_id)
+        post(apply_forum_topics, chat_id, topics)
+    except Exception as exc:
+        post(
+            notify,
+            "topics failed for %s: %s"
+            % (worker_chat_titles.get(chat_id, chat_id), exc),
+        )
+    finally:
+        worker_topics_loading.discard(chat_id)
+
+
+def ensure_topics_loaded(chat_id):
+    if chat_id in worker_topics_loaded or chat_id in worker_topics_loading:
+        return
+    asyncio.create_task(load_forum_topics(chat_id))
 
 
 async def on_logged_in():
@@ -434,15 +662,47 @@ async def acknowledge_read(chat_id):
         pass
 
 
-async def send_message(chat_id, text, reply_to=None):
+def message_from_updates(result):
+    updates = getattr(result, "updates", None) or []
+    for update in reversed(list(updates)):
+        message = getattr(update, "message", None)
+        if message is not None and getattr(message, "id", None) is not None:
+            return message
+    return None
+
+
+async def send_message(chat_key, text, reply_to=None):
+    chat_id = base_chat_id(chat_key)
+    topic_id = topic_id_of(chat_key)
     try:
-        message = await client.send_message(chat_id, text, reply_to=reply_to)
+        if topic_id not in (None, 1) and reply_to and reply_to != topic_id:
+            message_text, entities = text, None
+            parse_mode = getattr(client, "parse_mode", None)
+            if parse_mode:
+                message_text, entities = parse_mode.parse(text)
+            request = SendMessageRequest(
+                peer=chat_id,
+                message=message_text,
+                entities=entities,
+                reply_to=InputReplyToMessage(
+                    reply_to_msg_id=reply_to,
+                    top_msg_id=topic_id,
+                ),
+            )
+            message = message_from_updates(await client(request))
+        else:
+            send_reply = reply_to
+            if send_reply is None and topic_id not in (None, 1):
+                send_reply = topic_id
+            message = await client.send_message(chat_id, text, reply_to=send_reply)
+        if message is None:
+            return
         if remember_own(chat_id, message.id):
             post(
                 show_line,
-                chat_id,
+                chat_key,
                 None,
-                await format_message(message, chat_id, reply_to),
+                await format_message(message, chat_key, reply_to),
                 int(time.time()),
                 "telegram,self_msg,no_highlight",
             )
@@ -450,15 +710,20 @@ async def send_message(chat_id, text, reply_to=None):
         post(notify, "send failed: %s" % exc)
 
 
-async def send_file(chat_id, path):
+async def send_file(chat_key, path):
+    chat_id = base_chat_id(chat_key)
+    topic_id = topic_id_of(chat_key)
     try:
-        message = await client.send_file(chat_id, path)
+        if topic_id not in (None, 1):
+            message = await client.send_file(chat_id, path, reply_to=topic_id)
+        else:
+            message = await client.send_file(chat_id, path)
         if remember_own(chat_id, message.id):
             post(
                 show_line,
-                chat_id,
+                chat_key,
                 None,
-                await format_message(message, chat_id),
+                await format_message(message, chat_key),
                 int(time.time()),
                 "telegram,self_msg,no_highlight",
             )
@@ -466,14 +731,15 @@ async def send_file(chat_id, path):
         post(notify, "send failed: %s" % exc)
 
 
-async def delete_message(chat_id, message_id):
+async def delete_message(chat_key, message_id):
+    chat_id = base_chat_id(chat_key)
     try:
         await client.delete_messages(chat_id, [message_id])
-        forget_cached(chat_id, message_id)
+        forget_cached(chat_key, message_id)
         if claim_delete(chat_id, message_id):
             post(
                 show_line,
-                chat_id,
+                chat_key,
                 None,
                 "[deleted] #%d" % message_id,
                 int(time.time()),
@@ -483,7 +749,8 @@ async def delete_message(chat_id, message_id):
         post(notify, "delete failed: %s" % exc)
 
 
-async def download_attachment(chat_id, message_id, media_dir, launch):
+async def download_attachment(chat_key, message_id, media_dir, launch):
+    chat_id = base_chat_id(chat_key)
     try:
         message = await client.get_messages(chat_id, ids=message_id)
         if message is None or not getattr(message, "media", None):
@@ -499,18 +766,24 @@ async def download_attachment(chat_id, message_id, media_dir, launch):
         post(notify, "download failed: %s" % exc)
 
 
-async def load_history(chat_id, limit):
+async def load_history(chat_key, limit):
+    chat_id = base_chat_id(chat_key)
+    topic_id = topic_id_of(chat_key)
+    kwargs = {"reply_to": topic_id} if topic_id is not None else {}
     try:
-        messages = [m async for m in client.iter_messages(chat_id, limit=limit)]
+        messages = [
+            m async for m in client.iter_messages(chat_id, limit=limit, **kwargs)
+        ]
         ordered = list(reversed(messages))
         for message in ordered:
-            await cache_message(chat_id, message)
-        cache = message_cache.get(chat_id) or {}
-        missing = sorted({
-            message.reply_to_msg_id
-            for message in ordered
-            if message.reply_to_msg_id and message.reply_to_msg_id not in cache
-        })
+            await cache_message(chat_key, message)
+        cache = message_cache.get(chat_key) or {}
+        missing = set()
+        for message in ordered:
+            reply_id = message_reply_id(message, topic_id)
+            if reply_id and reply_id not in cache:
+                missing.add(reply_id)
+        missing = sorted(missing)
         if missing:
             try:
                 fetched = await client.get_messages(chat_id, ids=missing)
@@ -520,17 +793,17 @@ async def load_history(chat_id, limit):
                 fetched = [fetched] if fetched else []
             for target in fetched:
                 if target is not None:
-                    await cache_message(chat_id, target)
-            cache = message_cache.get(chat_id) or {}
+                    await cache_message(chat_key, target)
+            cache = message_cache.get(chat_key) or {}
             for message_id in missing:
                 if message_id not in cache:
-                    cache_put(chat_id, message_id, None)
+                    cache_put(chat_key, message_id, None)
         lines = []
         for message in ordered:
-            line = await format_message(message, chat_id)
+            line = await format_message(message, chat_key)
             if line:
                 lines.append((unix_time(message.date), line))
-        post(show_history, chat_id, lines)
+        post(show_history, chat_key, lines)
     except Exception as exc:
         post(notify, "history failed: %s" % exc)
 
@@ -541,18 +814,31 @@ async def handle_message(event, edit=False):
         chat_id = event.chat_id
         if message.out and not edit and not remember_own(chat_id, message.id):
             return
-        line = await format_message(message, chat_id)
-        if not line:
-            return
         try:
             chat = await event.get_chat()
         except Exception:
             chat = None
-        title = chat_title(chat_id, chat)
+        if chat is not None:
+            name = chat_title(chat_id, chat)
+            if name:
+                worker_chat_titles[chat_id] = name
+        if chat_id not in worker_forum_chats and getattr(chat, "forum", False):
+            worker_forum_chats.add(chat_id)
+            post(mark_forum, chat_id)
+            ensure_topics_loaded(chat_id)
+        is_forum = chat_id in worker_forum_chats
+        if is_forum and handle_topic_action(chat_id, message):
+            return
+        topic_id = topic_id_for_message(chat_id, message) if is_forum else None
+        key = (chat_id, topic_id) if is_forum else chat_id
+        line = await format_message(message, key)
+        if not line:
+            return
+        title = conversation_title(chat_id, topic_id, chat)
         if edit:
             post(
                 show_line,
-                chat_id,
+                key,
                 title,
                 "[edited #%d] %s" % (message.id, line),
                 unix_time(message.edit_date),
@@ -564,7 +850,7 @@ async def handle_message(event, edit=False):
                 if message.out
                 else "telegram,notify_message"
             )
-            post(show_line, chat_id, title, line, unix_time(message.date), tags)
+            post(show_line, key, title, line, unix_time(message.date), tags)
     except Exception as exc:
         kind = "edit" if edit else "event"
         post(notify, "%s error: %s" % (kind, exc))
@@ -574,14 +860,31 @@ async def handle_edit(event):
     await handle_message(event, edit=True)
 
 
+def locate_message_key(chat_id, message_id):
+    if chat_id not in worker_forum_chats:
+        return chat_id
+    topics = worker_forum_topics.get(chat_id) or {}
+    if message_id != 1 and message_id in topics:
+        return (chat_id, message_id)
+    for key, cache in message_cache.items():
+        if (
+            isinstance(key, tuple)
+            and key[0] == chat_id
+            and message_id in cache
+        ):
+            return key
+    return chat_id
+
+
 async def handle_read(event):
     try:
         chat_id = event.chat_id
         if chat_id is None or event.max_id is None:
             return
+        key = locate_message_key(chat_id, event.max_id)
         post(
             show_line,
-            chat_id,
+            key,
             None,
             "[read up to #%d]" % event.max_id,
             int(time.time()),
@@ -602,17 +905,21 @@ async def handle_delete(event):
         ]
         if not ids:
             return
+        groups = {}
         for message_id in ids:
-            forget_cached(event.chat_id, message_id)
-        text = " ".join("#%d" % message_id for message_id in ids)
-        post(
-            show_line,
-            event.chat_id,
-            None,
-            "[deleted] " + text,
-            int(time.time()),
-            "telegram,no_highlight",
-        )
+            key = locate_message_key(event.chat_id, message_id)
+            groups.setdefault(key, []).append(message_id)
+            forget_cached(key, message_id)
+        for key, message_ids in groups.items():
+            text = " ".join("#%d" % message_id for message_id in message_ids)
+            post(
+                show_line,
+                key,
+                None,
+                "[deleted] " + text,
+                int(time.time()),
+                "telegram,no_highlight",
+            )
     except Exception as exc:
         post(notify, "delete error: %s" % exc)
 
@@ -681,48 +988,78 @@ def ensure_root():
     return root_buffer
 
 
-def ensure_buffer(chat_id, title=None):
-    buffer = buffers.get(chat_id)
+def ensure_buffer(chat_key, title=None):
+    buffer = buffers.get(chat_key)
     if buffer:
         if title:
             weechat.buffer_set(buffer, "short_name", title)
             weechat.buffer_set(buffer, "title", "Telegram: %s" % title)
         return buffer
+    if isinstance(chat_key, tuple):
+        ensure_buffer(chat_key[0])
     ensure_root()
-    title = title or chats.get(chat_id) or str(chat_id)
-    buffer = weechat.buffer_new(
-        "telegram.%s" % chat_id, "input_cb", "", "close_cb", ""
-    )
+    title = title or chats.get(chat_key) or key_label(chat_key)
+    if isinstance(chat_key, tuple):
+        name = "telegram.%s.%s" % chat_key
+    else:
+        name = "telegram.%s" % chat_key
+    buffer = weechat.buffer_new(name, "input_cb", "", "close_cb", "")
     if not buffer:
         return ""
     weechat.buffer_set(buffer, "short_name", title)
     weechat.buffer_set(buffer, "title", "Telegram: %s" % title)
     weechat.buffer_set(buffer, "localvar_set_type", "telegram")
-    weechat.buffer_set(buffer, "localvar_set_chat_id", str(chat_id))
-    # Place the new chat after the root/last Telegram chat buffer.
+    weechat.buffer_set(buffer, "localvar_set_chat_id", str(base_chat_id(chat_key)))
+    if isinstance(chat_key, tuple):
+        weechat.buffer_set(buffer, "localvar_set_topic_id", str(chat_key[1]))
+    # Place normal chats after all Telegram buffers. Topic buffers stay directly
+    # after their forum group buffer, together with the group's other topics.
     anchors = [root_buffer] + list(buffers.values())
+    if isinstance(chat_key, tuple):
+        anchors = [
+            buf for key, buf in buffers.items()
+            if buf and (key == chat_key[0] or (
+                isinstance(key, tuple) and key[0] == chat_key[0]
+            ))
+        ]
     numbers = [
         weechat.buffer_get_integer(buf, "number") for buf in anchors if buf
     ]
     if numbers:
         weechat.buffer_set(buffer, "number", str(max(numbers) + 1))
-    buffers[chat_id] = buffer
-    buffer_chats[buffer] = chat_id
+    buffers[chat_key] = buffer
+    buffer_chats[buffer] = chat_key
     return buffer
 
 
-def mark_read(chat_id):
+def ensure_topic_buffers(chat_id):
+    for topic_id in main_forum_topics.get(chat_id) or {}:
+        key = (chat_id, topic_id)
+        ensure_buffer(key, chats.get(key))
+
+
+def active_chat_key(buffer):
+    key = buffer_chats.get(buffer)
+    if key is None:
+        return None
+    if not isinstance(key, tuple) and key in forum_chat_ids:
+        return None
+    return key
+
+
+def mark_read(chat_key):
+    chat_id = base_chat_id(chat_key)
     if worker is not None and worker.is_alive():
         schedule(acknowledge_read(chat_id))
 
 
-def show_line(chat_id, title, line, timestamp, tags):
-    buffer = ensure_buffer(chat_id, title)
+def show_line(chat_key, title, line, timestamp, tags):
+    buffer = ensure_buffer(chat_key, title)
     if not buffer:
         return
     weechat.prnt_date_tags(buffer, timestamp, tags, line)
     if "notify_message" in tags and buffer == weechat.current_buffer():
-        mark_read(chat_id)
+        mark_read(chat_key)
 
 
 def media_ready(path, launch):
@@ -747,8 +1084,8 @@ def media_ready(path, launch):
         notify("open failed: %s" % exc)
 
 
-def show_history(chat_id, lines):
-    buffer = buffers.get(chat_id)
+def show_history(chat_key, lines):
+    buffer = buffers.get(chat_key)
     if buffer:
         for timestamp, line in lines:
             weechat.prnt_date_tags(
@@ -757,10 +1094,10 @@ def show_history(chat_id, lines):
 
 
 def input_cb(data, buffer, input_data):
-    chat_id = buffer_chats.get(buffer)
+    chat_key = active_chat_key(buffer)
     text = input_data.strip()
-    if chat_id is not None and text:
-        schedule(send_message(chat_id, text))
+    if chat_key is not None and text:
+        schedule(send_message(chat_key, text))
     return weechat.WEECHAT_RC_OK
 
 
@@ -769,10 +1106,10 @@ def close_cb(data, buffer):
     if buffer == root_buffer:
         root_buffer = None
         return weechat.WEECHAT_RC_OK
-    chat_id = buffer_chats.pop(buffer, None)
-    if chat_id is not None:
-        buffers.pop(chat_id, None)
-        history_loaded.discard(chat_id)
+    chat_key = buffer_chats.pop(buffer, None)
+    if chat_key is not None:
+        buffers.pop(chat_key, None)
+        history_loaded.discard(chat_key)
     return weechat.WEECHAT_RC_OK
 
 
@@ -791,9 +1128,9 @@ def timer_cb(data, remaining):
     current = weechat.current_buffer()
     if current != last_buffer:
         last_buffer = current
-        chat_id = buffer_chats.get(current)
-        if chat_id is not None:
-            mark_read(chat_id)
+        chat_key = active_chat_key(current)
+        if chat_key is not None:
+            mark_read(chat_key)
     return weechat.WEECHAT_RC_OK
 
 
@@ -803,14 +1140,37 @@ def command_list(arg, buffer=""):
         return
     query = arg.strip().lower()
     count = 0
-    for chat_id in chat_order:
-        title = chats.get(chat_id, str(chat_id))
-        if query and query != str(chat_id) and query not in title.lower():
+    for key in chat_order:
+        title = chats.get(key, key_label(key))
+        display_id = key_label(key)
+        if query and query != display_id.lower() and query not in title.lower():
             continue
-        weechat.prnt(buffer, "  %16d  %s" % (chat_id, title))
+        if isinstance(key, tuple):
+            topic = (main_forum_topics.get(key[0]) or {}).get(key[1], title)
+            weechat.prnt(buffer, "  %16s    %s" % (display_id, topic))
+        else:
+            weechat.prnt(buffer, "  %16d  %s" % (key, title))
         count += 1
     if not count:
         notify("no match", buffer)
+
+
+def match_chats(query):
+    query = query.strip()
+    lowered = query.lower()
+    for key in chat_order:
+        if key_label(key).lower() == lowered:
+            return [key]
+    exact = [
+        key for key in chat_order
+        if chats.get(key, "").lower() == lowered
+    ]
+    if exact:
+        return exact
+    return [
+        key for key in chat_order
+        if lowered in chats.get(key, "").lower()
+    ]
 
 
 def command_open(arg, buffer=""):
@@ -822,14 +1182,7 @@ def command_open(arg, buffer=""):
         notify("no chats loaded (logged in? try /tg login)", buffer)
         return
 
-    if query.lstrip("-").isdigit() and int(query) in chats:
-        matches = [int(query)]
-    else:
-        matches = [
-            chat_id
-            for chat_id in chat_order
-            if query.lower() in chats.get(chat_id, "").lower()
-        ]
+    matches = match_chats(query)
     if not matches:
         notify("no chat matches %r" % query, buffer)
         return
@@ -838,22 +1191,45 @@ def command_open(arg, buffer=""):
         command_list(query, buffer)
         return
 
-    chat_id = matches[0]
-    weechat.buffer_set(ensure_buffer(chat_id, chats[chat_id]), "display", "1")
-    if chat_id in history_loaded or worker is None or not worker.is_alive():
+    chat_key = matches[0]
+    base_id = base_chat_id(chat_key)
+    is_forum_parent = (
+        not isinstance(chat_key, tuple) and chat_key in forum_chat_ids
+    )
+    if isinstance(chat_key, tuple):
+        ensure_buffer(base_id, chats.get(base_id))
+        ensure_topic_buffers(base_id)
+    weechat.buffer_set(
+        ensure_buffer(chat_key, chats.get(chat_key)), "display", "1"
+    )
+    if is_forum_parent:
+        ensure_topic_buffers(chat_key)
+        if worker is not None and worker.is_alive() and (
+            chat_key not in main_topics_loaded
+        ):
+            schedule(load_forum_topics(chat_key))
         return
-    history_loaded.add(chat_id)
+    if (
+        isinstance(chat_key, tuple)
+        and worker is not None
+        and worker.is_alive()
+        and base_id not in main_topics_loaded
+    ):
+        schedule(load_forum_topics(base_id))
+    if chat_key in history_loaded or worker is None or not worker.is_alive():
+        return
+    history_loaded.add(chat_key)
     try:
         limit = int(option("history") or 0)
     except ValueError:
         limit = 20
     if limit > 0:
-        schedule(load_history(chat_id, limit))
+        schedule(load_history(chat_key, limit))
 
 
 def command_reply(arg, buffer):
-    chat_id = buffer_chats.get(buffer)
-    if chat_id is None:
+    chat_key = active_chat_key(buffer)
+    if chat_key is None:
         notify("not in a telegram buffer", buffer)
         return
     raw_id, _, text = arg.partition(" ")
@@ -861,35 +1237,35 @@ def command_reply(arg, buffer):
     if message_id is None or not text.strip():
         notify("usage: /tg reply <message id> <text>", buffer)
         return
-    schedule(send_message(chat_id, text.strip(), reply_to=message_id))
+    schedule(send_message(chat_key, text.strip(), reply_to=message_id))
 
 
 def completion_chats_cb(data, completion_item, buffer, completion):
-    for chat_id, title in chats.items():
+    for chat_key, title in chats.items():
         weechat.completion_list_add(
             completion, title, 0, weechat.WEECHAT_LIST_POS_SORT
         )
         weechat.completion_list_add(
-            completion, str(chat_id), 0, weechat.WEECHAT_LIST_POS_SORT
+            completion, key_label(chat_key), 0, weechat.WEECHAT_LIST_POS_SORT
         )
     return weechat.WEECHAT_RC_OK
 
 
 def command_delete(arg, buffer):
-    chat_id = buffer_chats.get(buffer)
-    if chat_id is None:
+    chat_key = active_chat_key(buffer)
+    if chat_key is None:
         notify("not in a telegram buffer", buffer)
         return
     message_id = parse_message_id(arg)
     if message_id is None:
         notify("usage: /tg delete <message id>", buffer)
         return
-    schedule(delete_message(chat_id, message_id))
+    schedule(delete_message(chat_key, message_id))
 
 
 def command_file(arg, buffer):
-    chat_id = buffer_chats.get(buffer)
-    if chat_id is None:
+    chat_key = active_chat_key(buffer)
+    if chat_key is None:
         notify("not in a telegram buffer", buffer)
         return
     if not arg:
@@ -899,12 +1275,12 @@ def command_file(arg, buffer):
     if not os.path.isfile(path):
         notify("no such file: %s" % path, buffer)
         return
-    schedule(send_file(chat_id, path))
+    schedule(send_file(chat_key, path))
 
 
 def command_view(arg, buffer, launch=True):
-    chat_id = buffer_chats.get(buffer)
-    if chat_id is None:
+    chat_key = active_chat_key(buffer)
+    if chat_key is None:
         notify("not in a telegram buffer", buffer)
         return
     message_id = parse_message_id(arg)
@@ -914,7 +1290,7 @@ def command_view(arg, buffer, launch=True):
     media_dir = os.path.expanduser(
         option("media_dir").strip() or DEFAULTS["media_dir"]
     )
-    schedule(download_attachment(chat_id, message_id, media_dir, launch))
+    schedule(download_attachment(chat_key, message_id, media_dir, launch))
 
 
 def command_cb(data, buffer, args):
