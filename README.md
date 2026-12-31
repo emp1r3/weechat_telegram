@@ -3,6 +3,8 @@
 Minimal Telegram user client for [WeeChat](https://weechat.org/) using
 [Telethon](https://docs.telethon.dev/).
 
+![WeeChat Telegram screenshot](weechat_telegram.png)
+
 ## Dependencies
 
 - [WeeChat](https://weechat.org/download/) with the Python plugin
