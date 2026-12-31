@@ -75,6 +75,7 @@ Or set the `phone` option above and use `/tg login` without an argument.
 ```text
 /tg list [filter]
 /tg open <id|title>
+/tg user <@username>
 /tg reply <message-id> <text>
 /tg delete <message-id>
 /tg file <local-file>
@@ -84,7 +85,8 @@ Or set the `phone` option above and use `/tg login` without an argument.
 ```
 
 Type in a Telegram buffer to send a message. `/tg file` sends images as photos
-and all other files as documents.
+and all other files as documents. `/tg user <@username>` looks up a user's
+profile, all usernames, and groups in common.
 
 Forum groups have a parent group buffer plus separate buffers for each topic
 below it. The parent buffer is not a message target. Topic ids in `/tg list` and

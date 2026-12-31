@@ -16,6 +16,7 @@ Everyday use:
 
     /tg list [filter]
     /tg open <id|title>
+    /tg user <@username>
     /tg reply <message-id> <text>
     /tg delete <message-id>
     /tg file <local-file>
@@ -60,19 +61,30 @@ import threading
 import time
 
 import weechat
-from telethon import TelegramClient, errors, events
+from telethon import TelegramClient, errors, events, utils
 from telethon.tl.functions.channels import GetForumTopicsRequest
-from telethon.tl.functions.messages import SendMessageRequest
+from telethon.tl.functions.messages import (
+    GetCommonChatsRequest,
+    SendMessageRequest,
+)
+from telethon.tl.functions.users import GetFullUserRequest
 from telethon.tl.types import (
     InputReplyToMessage,
     MessageActionTopicCreate,
     MessageActionTopicEdit,
     PeerUser,
+    User,
+    UserStatusEmpty,
+    UserStatusLastMonth,
+    UserStatusLastWeek,
+    UserStatusOffline,
+    UserStatusOnline,
+    UserStatusRecently,
 )
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.9"
+SCRIPT_VERSION = "0.10"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
@@ -87,8 +99,8 @@ DEFAULTS = {
 
 COMMAND_USAGE = (
     "login [phone] | code <code> | password <pw> | list [filter] | "
-    "open <id|title> | reply <id> <text> | delete <id> | file <path> | "
-    "view <id> | status | reconnect"
+    "open <id|title> | user <@username> | reply <id> <text> | "
+    "delete <id> | file <path> | view <id> | status | reconnect"
 )
 
 # Worker -> main thread queue. The Telethon thread must never call weechat.*.
@@ -175,21 +187,40 @@ def set_status(text):
 
 # ---- worker thread (Telethon/asyncio; never calls weechat.*) ----
 
+def entity_username_entries(entity):
+    entries = []
+    seen = set()
+    primary = getattr(entity, "username", None)
+    if primary:
+        entries.append((primary, None, None))
+        seen.add(primary)
+    for item in list(getattr(entity, "usernames", None) or ()):
+        name = getattr(item, "username", None)
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        entries.append(
+            (
+                name,
+                getattr(item, "editable", None),
+                getattr(item, "active", None),
+            )
+        )
+    return entries
+
+
 def entity_username(entity):
     username = getattr(entity, "username", None)
     if username:
         return username
     # Accounts with collectible usernames have username=None and the names
     # in usernames instead; the first active entry is the main one.
-    usernames = list(getattr(entity, "usernames", None) or ())
-    for item in usernames:
-        name = getattr(item, "username", None)
-        if name and getattr(item, "active", True) is not False:
+    entries = entity_username_entries(entity)
+    for name, _editable, active in entries:
+        if active is not False:
             return name
-    for item in usernames:
-        name = getattr(item, "username", None)
-        if name:
-            return name
+    for name, _editable, _active in entries:
+        return name
     return None
 
 
@@ -941,6 +972,270 @@ async def handle_delete(event):
         post(notify, "delete error: %s" % exc)
 
 
+def format_datetime(value):
+    if value is None:
+        return "?"
+    try:
+        return value.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+    except Exception:
+        return str(value)
+
+
+def format_user_status(status):
+    if isinstance(status, UserStatusOnline):
+        return "online"
+    if isinstance(status, UserStatusOffline):
+        return "last seen " + format_datetime(getattr(status, "was_online", None))
+    if isinstance(status, UserStatusRecently):
+        return "last seen recently"
+    if isinstance(status, UserStatusLastWeek):
+        return "last seen within a week"
+    if isinstance(status, UserStatusLastMonth):
+        return "last seen within a month"
+    if status is None or isinstance(status, UserStatusEmpty):
+        return "hidden"
+    return type(status).__name__
+
+
+def format_user_info(
+    user,
+    full,
+    common_chats,
+    username=None,
+    full_error=None,
+    common_error=None,
+):
+    requested = username or entity_username(user)
+    lines = ["User info for @%s:" % requested] if requested else ["User info:"]
+    user_id = getattr(user, "id", None)
+    lines.append("ID: %s" % (user_id if user_id is not None else "?"))
+    lines.append("Name: %s" % entity_name(user))
+
+    entries = entity_username_entries(user)
+    lines.append("Number of usernames: %d" % len(entries))
+    if entries:
+        main_username = entity_username(user)
+        labels = []
+        for name, editable, active in entries:
+            tags = []
+            if name == main_username:
+                tags.append("main")
+            if active is False:
+                tags.append("inactive")
+            elif active is True:
+                tags.append("active")
+            if editable is True:
+                tags.append("editable")
+            elif editable is False:
+                tags.append("collectible")
+            label = "@" + name
+            if tags:
+                label += " (" + ", ".join(tags) + ")"
+            labels.append(label)
+        lines.append("Username list: " + ", ".join(labels))
+    else:
+        lines.append("Username list: none")
+
+    phone = getattr(user, "phone", None)
+    lines.append("Phone: %s" % (phone or "not available"))
+
+    flags = []
+    for attr, label in (
+        ("contact", "contact"),
+        ("mutual_contact", "mutual contact"),
+        ("close_friend", "close friend"),
+        ("bot", "bot"),
+        ("verified", "verified"),
+        ("premium", "premium"),
+        ("scam", "scam"),
+        ("fake", "fake"),
+        ("support", "support"),
+        ("deleted", "deleted"),
+        ("restricted", "restricted"),
+        ("bot_business", "business bot"),
+        ("stories_hidden", "stories hidden"),
+        ("stories_unavailable", "stories unavailable"),
+    ):
+        if getattr(user, attr, False):
+            flags.append(label)
+    lines.append("User flags: " + (", ".join(flags) if flags else "none"))
+
+    lines.append("Status: " + format_user_status(getattr(user, "status", None)))
+    lang_code = getattr(user, "lang_code", None)
+    if lang_code:
+        lines.append("Language: %s" % lang_code)
+    photo = getattr(user, "photo", None)
+    has_photo = bool(photo) and "Empty" not in type(photo).__name__
+    lines.append("Profile photo: %s" % ("yes" if has_photo else "no"))
+    restrictions = getattr(user, "restriction_reason", None) or []
+    if restrictions:
+        parts = []
+        for reason in restrictions:
+            if isinstance(reason, str):
+                parts.append(reason)
+            else:
+                parts.append(
+                    getattr(reason, "text", None)
+                    or getattr(reason, "reason", None)
+                    or type(reason).__name__
+                )
+        lines.append("Restrictions: " + "; ".join(parts))
+    bot_info_version = getattr(user, "bot_info_version", None)
+    if bot_info_version:
+        lines.append("Bot info version: %s" % bot_info_version)
+
+    common_count = len(common_chats) if common_chats is not None else None
+    if full is not None:
+        about = getattr(full, "about", None)
+        lines.append("Bio: " + (about.replace("\n", " ⏎ ") if about else "none"))
+        birthday = getattr(full, "birthday", None)
+        if birthday is not None:
+            day = getattr(birthday, "day", None)
+            month = getattr(birthday, "month", None)
+            year = getattr(birthday, "year", None)
+            if day and month:
+                if year:
+                    birthday_text = "%04d-%02d-%02d" % (year, month, day)
+                else:
+                    birthday_text = "%02d-%02d" % (month, day)
+                lines.append("Birthday: " + birthday_text)
+        full_flags = []
+        for attr, label in (
+            ("blocked", "blocked"),
+            ("phone_calls_available", "phone calls available"),
+            ("phone_calls_private", "phone calls private"),
+            ("voice_calls_available", "voice calls available"),
+            ("video_calls_available", "video calls available"),
+            ("voice_messages_forbidden", "voice messages forbidden"),
+            ("translations_disabled", "translations disabled"),
+            ("stories_pinned_available", "stories pinned available"),
+            ("read_dates_private", "read dates private"),
+        ):
+            if getattr(full, attr, False):
+                full_flags.append(label)
+        if full_flags:
+            lines.append("Profile flags: " + ", ".join(full_flags))
+        full_common = getattr(full, "common_chats_count", None)
+        if full_common is not None:
+            common_count = full_common
+        channel_id = getattr(full, "personal_channel_id", None)
+        if channel_id:
+            lines.append("Personal channel id: %s" % channel_id)
+        gifts = getattr(full, "stargifts_count", None)
+        if gifts:
+            lines.append("Star gifts: %s" % gifts)
+        paid = getattr(full, "send_paid_messages_stars", None)
+        if paid:
+            lines.append("Paid messages: %s stars" % paid)
+        bot_info = getattr(full, "bot_info", None)
+        if bot_info is not None:
+            desc = getattr(bot_info, "description", None)
+            if desc:
+                lines.append("Bot description: " + desc.replace("\n", " ⏎ "))
+            commands = getattr(bot_info, "commands", None) or []
+            if commands:
+                names = [
+                    "/" + (getattr(cmd, "command", None) or "?")
+                    for cmd in commands
+                ]
+                lines.append("Bot commands: " + ", ".join(names))
+    else:
+        lines.append("Bio: not available")
+        if full_error:
+            lines.append("Full profile: unavailable (%s)" % full_error)
+
+    if common_count is not None:
+        lines.append("Groups in common: %d" % common_count)
+    if common_error:
+        lines.append("Groups in common list: unavailable (%s)" % common_error)
+    elif common_chats:
+        lines.append("Groups in common list (%d):" % len(common_chats))
+        for chat in common_chats:
+            title = getattr(chat, "title", None) or entity_name(chat)
+            try:
+                cid = utils.get_peer_id(chat)
+            except Exception:
+                cid = getattr(chat, "id", "?")
+            label = "%s (%s)" % (title, cid)
+            chat_username = entity_username(chat)
+            if chat_username:
+                label += " @%s" % chat_username
+            lines.append("  - " + label)
+    elif common_chats is not None:
+        lines.append("Groups in common list: none")
+    return lines
+
+
+async def fetch_common_chats(user):
+    chats = []
+    seen = set()
+    max_id = 0
+    while True:
+        result = await client(
+            GetCommonChatsRequest(user_id=user, max_id=max_id, limit=100)
+        )
+        page = list(getattr(result, "chats", None) or [])
+        added = 0
+        for chat in page:
+            cid = getattr(chat, "id", None)
+            key = cid if cid is not None else id(chat)
+            if key in seen:
+                continue
+            seen.add(key)
+            chats.append(chat)
+            added += 1
+        if len(page) < 100 or not page or not added:
+            break
+        last_id = getattr(page[-1], "id", None) or 0
+        if not last_id or last_id == max_id:
+            break
+        max_id = last_id
+    return chats
+
+
+async def lookup_user(username, buffer):
+    try:
+        user = await client.get_entity(username)
+        if not isinstance(user, User):
+            post(notify, "@%s is not a user" % username, buffer)
+            return
+        full = None
+        full_error = None
+        try:
+            result = await client(GetFullUserRequest(user))
+            full = getattr(result, "full_user", result)
+        except Exception as exc:
+            full_error = str(exc)
+        common_chats = None
+        common_error = None
+        try:
+            common_chats = await fetch_common_chats(user)
+        except Exception as exc:
+            common_error = str(exc)
+        post(
+            show_user_info,
+            buffer,
+            format_user_info(
+                user,
+                full,
+                common_chats,
+                username=username,
+                full_error=full_error,
+                common_error=common_error,
+            ),
+        )
+    except errors.FloodWaitError as exc:
+        post(notify, "flood wait: retry in %d seconds" % exc.seconds, buffer)
+    except errors.UsernameNotOccupiedError:
+        post(notify, "user not found: @%s" % username, buffer)
+    except errors.UsernameInvalidError:
+        post(notify, "invalid username: @%s" % username, buffer)
+    except ValueError:
+        post(notify, "user not found: @%s" % username, buffer)
+    except Exception as exc:
+        post(notify, "user lookup failed: %s" % exc, buffer)
+
+
 async def connect_client(api_id, api_hash, session):
     global client, ready
     event = ready = asyncio.Event()
@@ -1108,6 +1403,33 @@ def show_history(chat_key, lines):
             weechat.prnt_date_tags(
                 buffer, timestamp, "telegram,no_highlight,no_log", line
             )
+
+
+def show_user_info(buffer, lines):
+    for line in lines:
+        notify(line, buffer)
+
+
+def normalize_username(value):
+    value = value.strip()
+    lowered = value.lower()
+    for prefix in ("https://t.me/", "http://t.me/", "t.me/"):
+        if lowered.startswith(prefix):
+            value = value[len(prefix):]
+            break
+    value = value.split("/", 1)[0].split("?", 1)[0].strip().lstrip("@")
+    return value
+
+
+def command_user(arg, buffer=""):
+    username = normalize_username(arg)
+    if not username:
+        notify("usage: /tg user <@username>", buffer)
+        return
+    if worker is None or not worker.is_alive():
+        notify("not connected (use /tg login or /tg reconnect)", buffer)
+        return
+    schedule(lookup_user(username, buffer))
 
 
 def input_cb(data, buffer, input_data):
@@ -1339,6 +1661,8 @@ def command_cb(data, buffer, args):
         command_list(arg, buffer)
     elif sub == "open":
         command_open(arg, buffer)
+    elif sub == "user":
+        command_user(arg, buffer)
     elif sub == "reply":
         command_reply(arg, buffer)
     elif sub == "delete":
@@ -1440,6 +1764,7 @@ def init():
         "login: request login code (phone as argument, or plugin option phone)\n"
         "code: submit login code; password: submit 2FA password\n"
         "list: list chats (optional filter); open: open chat buffer (loads history)\n"
+        "user: look up a user by @username (usernames, bio, common groups, flags)\n"
         "reply: reply to message #id in current chat buffer\n"
         "delete: delete message #id for everyone (needs permission in groups)\n"
         "file: send local file (images as photos, other files as documents)\n"
@@ -1447,8 +1772,8 @@ def init():
         "  downloads use plugin option plugins.var.python.telegram.media_dir\n"
         "read receipts: sent messages show [read up to #id] when the other side reads them\n"
         "status: show connection status; reconnect: disconnect and reconnect",
-        "login || code || password || list || open %(telegram_chats) || reply || "
-        "delete || file || view || get || download || status || reconnect",
+        "login || code || password || list || open %(telegram_chats) || user || "
+        "reply || delete || file || view || get || download || status || reconnect",
         "command_cb",
         "",
     )
