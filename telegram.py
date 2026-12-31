@@ -6,9 +6,9 @@ API credentials are read from WeeChat plugin options, not stored in this file:
     /set plugins.var.python.telegram.api_hash 0123456789abcdef0123456789abcdef
     /set plugins.var.python.telegram.phone +49123456789      (optional)
 
-Then load/reload the script and log in:
+Then load/reload the script and log in (phone can also be passed directly):
 
-    /tg login
+    /tg login [+49123456789]
     /tg code 12345
     /tg password <2fa-password>      (only if Telegram asks for it)
 
@@ -1042,7 +1042,7 @@ def init():
         "tg",
         "Telegram user client (Telethon)",
         COMMAND_USAGE,
-        "login: request login code (phone defaults to plugin option phone)\n"
+        "login: request login code (phone as argument, or plugin option phone)\n"
         "code: submit login code; password: submit 2FA password\n"
         "list: list chats (optional filter); open: open chat buffer (loads history)\n"
         "reply: reply to message #id in current chat buffer\n"
