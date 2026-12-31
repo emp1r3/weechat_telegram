@@ -175,7 +175,7 @@ def set_status(text):
 
 # ---- worker thread (Telethon/asyncio; never calls weechat.*) ----
 
-def entity_name(entity):
+def entity_name(entity, include_username=False):
     if entity is None:
         return "?"
     full_name = " ".join(
@@ -184,12 +184,11 @@ def entity_name(entity):
             getattr(entity, "last_name", None),
         ) if part
     )
-    return (
-        getattr(entity, "title", None)
-        or full_name
-        or getattr(entity, "username", None)
-        or str(getattr(entity, "id", "?"))
-    )
+    name = getattr(entity, "title", None) or full_name
+    username = getattr(entity, "username", None)
+    if include_username and name and username:
+        return "%s (@%s)" % (name, username)
+    return name or username or str(getattr(entity, "id", "?"))
 
 
 def chat_title(chat_id, chat):
@@ -284,7 +283,7 @@ async def message_author(message):
         sender = await message.get_sender()
     except Exception:
         sender = None
-    return entity_name(sender) if sender is not None else None
+    return entity_name(sender, include_username=True) if sender is not None else None
 
 
 def topic_id_for_message(chat_id, message):
