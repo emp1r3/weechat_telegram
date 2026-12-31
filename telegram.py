@@ -175,6 +175,24 @@ def set_status(text):
 
 # ---- worker thread (Telethon/asyncio; never calls weechat.*) ----
 
+def entity_username(entity):
+    username = getattr(entity, "username", None)
+    if username:
+        return username
+    # Accounts with collectible usernames have username=None and the names
+    # in usernames instead; the first active entry is the main one.
+    usernames = list(getattr(entity, "usernames", None) or ())
+    for item in usernames:
+        name = getattr(item, "username", None)
+        if name and getattr(item, "active", True) is not False:
+            return name
+    for item in usernames:
+        name = getattr(item, "username", None)
+        if name:
+            return name
+    return None
+
+
 def entity_name(entity, include_username=False):
     if entity is None:
         return "?"
@@ -185,7 +203,7 @@ def entity_name(entity, include_username=False):
         ) if part
     )
     name = getattr(entity, "title", None) or full_name
-    username = getattr(entity, "username", None)
+    username = entity_username(entity)
     if include_username and name and username:
         return "%s (@%s)" % (name, username)
     return name or username or str(getattr(entity, "id", "?"))
