@@ -39,7 +39,11 @@ Unload or reload with `/script unload telegram` and `/script reload telegram`.
 /set plugins.var.python.telegram.api_id <api-id>
 /set plugins.var.python.telegram.api_hash <api-hash>
 /set plugins.var.python.telegram.phone +<phone>   # optional
+/set plugins.var.python.telegram.media_dir ~/Downloads/telegram   # optional
 ```
+
+`/tg view` and `/tg get` save attachments to `media_dir`
+(default: `~/.local/share/weechat/telegram-media`).
 
 ## Login
 

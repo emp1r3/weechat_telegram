@@ -30,9 +30,11 @@ with or without the leading '#'.
 `/tg delete` removes the message for everyone (in groups you need permission).
 
 `/tg file` sends a local file (images as photos, other files are sent as documents).
-`/tg view` downloads the attachment of message #id to the media directory and
-opens it with xdg-open when a graphical display is available; otherwise it
-prints the saved path. WeeChat itself cannot render images inline.
+`/tg view` downloads the attachment of message #id to the `media_dir` option
+(`plugins.var.python.telegram.media_dir`, default
+`~/.local/share/weechat/telegram-media`) and opens it with xdg-open when a
+graphical display is available; otherwise it prints the saved path. WeeChat
+itself cannot render images inline.
 
 Replies show the original message inline, for example:
 `#150 ↳#100 (you: "dinner at 8?") sure`. If the original was deleted or cannot
@@ -1049,6 +1051,7 @@ def init():
         "delete: delete message #id for everyone (needs permission in groups)\n"
         "file: send local file (images as photos, other files as documents)\n"
         "view: download attachment of message #id and open it; get/download: save only\n"
+        "  downloads use plugin option plugins.var.python.telegram.media_dir\n"
         "read receipts: sent messages show [read up to #id] when the other side reads them\n"
         "status: show connection status; reconnect: disconnect and reconnect",
         "login || code || password || list || open %(telegram_chats) || reply || "
