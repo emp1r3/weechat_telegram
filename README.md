@@ -90,6 +90,8 @@ user's profile, all usernames, groups in common, and available location/country
 data. Users without a public username can be looked up by phone number or
 numeric user id. Add `photo` to download and open the current profile photo, or
 `media` to download and open all profile photos (saved under `media_dir`).
+Senders without a public username are shown in messages as `Name (id: 123)` so
+their numeric id can be copied for `/tg user <id>`.
 
 Forum groups have a parent group buffer plus separate buffers for each topic
 below it. The parent buffer is not a message target. Topic ids in `/tg list` and

@@ -235,8 +235,12 @@ def entity_name(entity, include_username=False):
     )
     name = getattr(entity, "title", None) or full_name
     username = entity_username(entity)
-    if include_username and name and username:
-        return "%s (@%s)" % (name, username)
+    if include_username and username:
+        return "%s (@%s)" % (name, username) if name else "@%s" % username
+    if include_username and not username:
+        entity_id = getattr(entity, "id", None)
+        if entity_id is not None:
+            return "%s (id: %d)" % (name, entity_id) if name else str(entity_id)
     return name or username or str(getattr(entity, "id", "?"))
 
 
