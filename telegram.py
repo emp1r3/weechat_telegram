@@ -17,6 +17,8 @@ Everyday use:
     /tg list [filter]
     /tg open <id|title>
     /tg user <@username> [photo|media]
+    /tg channel <@username|invite-link|id>
+    /tg join <invite-link|@username>
     /tg reply <message-id> <text>
     /tg delete <message-id>
     /tg file <local-file>
@@ -62,13 +64,22 @@ import time
 
 import weechat
 from telethon import TelegramClient, errors, events, utils
-from telethon.tl.functions.channels import GetForumTopicsRequest
+from telethon.tl.functions.channels import (
+    GetForumTopicsRequest,
+    GetFullChannelRequest,
+    JoinChannelRequest,
+)
 from telethon.tl.functions.messages import (
+    CheckChatInviteRequest,
     GetCommonChatsRequest,
+    GetFullChatRequest,
+    ImportChatInviteRequest,
     SendMessageRequest,
 )
 from telethon.tl.functions.users import GetFullUserRequest
 from telethon.tl.types import (
+    Channel,
+    Chat,
     InputReplyToMessage,
     MessageActionTopicCreate,
     MessageActionTopicEdit,
@@ -84,7 +95,7 @@ from telethon.tl.types import (
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.10"
+SCRIPT_VERSION = "0.11"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
@@ -100,6 +111,7 @@ DEFAULTS = {
 COMMAND_USAGE = (
     "login [phone] | code <code> | password <pw> | list [filter] | "
     "open <id|title> | user <@username|+phone|id> [photo|media] | "
+    "channel <@username|invite-link|id> | join <invite-link|@username> | "
     "reply <id> <text> | delete <id> | file <path> | view <id> | status | reconnect"
 )
 
@@ -1218,6 +1230,224 @@ def format_user_info(
     return lines
 
 
+def channel_invite_links(channel, full=None, invite_link=None):
+    links = []
+
+    def add(value):
+        if value is None:
+            return
+        if isinstance(value, (list, tuple, set)):
+            for item in value:
+                add(item)
+            return
+        if isinstance(value, str):
+            link = value.strip()
+        else:
+            link = getattr(value, "link", None)
+        if link and link not in links:
+            links.append(link)
+
+    add(invite_link)
+    if channel is not None:
+        for name, _editable, _active in entity_username_entries(channel):
+            add("https://t.me/%s" % name)
+        add(getattr(channel, "invite_link", None))
+    if full is not None:
+        add(getattr(full, "exported_invite", None))
+        add(getattr(full, "invite_link", None))
+        add(getattr(full, "invite_links", None))
+    return links
+
+
+def format_channel_info(
+    channel,
+    full=None,
+    username=None,
+    full_error=None,
+    invite_link=None,
+    preview=None,
+):
+    source = channel if channel is not None else preview
+    if source is None:
+        source = full
+    requested = username or invite_link
+    if requested:
+        lines = ["Channel info for %s:" % target_label(requested)]
+    else:
+        lines = ["Channel info:"]
+
+    channel_id = getattr(source, "id", None)
+    if channel_id is None and full is not None:
+        channel_id = getattr(full, "id", None)
+    lines.append("ID: %s" % (channel_id if channel_id is not None else "?"))
+    title = getattr(source, "title", None) or entity_name(source)
+    lines.append("Title: %s" % (title or "?"))
+
+    is_chat = isinstance(source, Chat)
+    is_broadcast = bool(
+        getattr(source, "broadcast", False)
+        or (
+            preview is not None
+            and getattr(preview, "channel", False)
+            and not getattr(preview, "megagroup", False)
+        )
+    )
+    is_supergroup = bool(
+        getattr(source, "megagroup", False)
+        or getattr(source, "forum", False)
+        or (preview is not None and getattr(preview, "megagroup", False))
+    )
+    if is_chat:
+        kind = "group"
+    elif is_broadcast:
+        kind = "channel"
+    elif is_supergroup:
+        kind = "supergroup"
+    else:
+        kind = "channel"
+    lines.append("Type: %s" % kind)
+
+    entries = entity_username_entries(source)
+    lines.append("Number of usernames: %d" % len(entries))
+    if entries:
+        main_username = entity_username(source)
+        labels = []
+        for name, editable, active in entries:
+            tags = []
+            if name == main_username:
+                tags.append("main")
+            if active is False:
+                tags.append("inactive")
+            elif active is True:
+                tags.append("active")
+            if editable is True:
+                tags.append("editable")
+            elif editable is False:
+                tags.append("collectible")
+            label = "@" + name
+            if tags:
+                label += " (" + ", ".join(tags) + ")"
+            labels.append(label)
+        lines.append("Username list: " + ", ".join(labels))
+    else:
+        lines.append("Username list: none")
+
+    about = getattr(full, "about", None) if full is not None else None
+    if about is None and preview is not None:
+        about = getattr(preview, "about", None)
+    if full is not None or preview is not None:
+        lines.append(
+            "Description: "
+            + (about.replace("\n", " ⏎ ") if about else "none")
+        )
+    else:
+        lines.append("Description: not available")
+
+    participants = (
+        getattr(full, "participants_count", None)
+        if full is not None
+        else None
+    )
+    if participants is None and source is not None:
+        participants = getattr(source, "participants_count", None)
+    if participants is None and preview is not None:
+        participants = getattr(preview, "participants_count", None)
+    if participants is not None:
+        count_label = "Subscribers" if is_broadcast else "Members"
+        lines.append("%s: %s" % (count_label, participants))
+
+    if full is not None:
+        online = getattr(full, "online_count", None)
+        if online is not None:
+            lines.append("Online: %s" % online)
+        admins = getattr(full, "admins_count", None)
+        if admins is not None:
+            lines.append("Admins: %s" % admins)
+
+    flags = []
+    for attr, label in (
+        ("creator", "creator"),
+        ("verified", "verified"),
+        ("scam", "scam"),
+        ("fake", "fake"),
+        ("restricted", "restricted"),
+        ("signatures", "signatures"),
+        ("noforwards", "no forwards"),
+        ("forum", "forum"),
+        ("gigagroup", "gigagroup"),
+        ("join_request", "join request"),
+        ("join_to_send", "join to send"),
+        ("slowmode_enabled", "slow mode"),
+        ("stories_hidden", "stories hidden"),
+        ("stories_unavailable", "stories unavailable"),
+        ("deactivated", "deactivated"),
+        ("has_link", "has link"),
+        ("has_geo", "has geo"),
+        ("call_active", "call active"),
+    ):
+        found = bool(
+            getattr(source, attr, False)
+            or (preview is not None and getattr(preview, attr, False))
+        )
+        if found:
+            flags.append(label)
+    if preview is not None:
+        if getattr(preview, "public", False):
+            flags.append("public")
+        if getattr(preview, "request_needed", False):
+            flags.append("request needed")
+    lines.append("Channel flags: " + (", ".join(flags) if flags else "none"))
+
+    restrictions = getattr(source, "restriction_reason", None) or []
+    if restrictions:
+        parts = []
+        for reason in restrictions:
+            if isinstance(reason, str):
+                parts.append(reason)
+            else:
+                parts.append(
+                    getattr(reason, "text", None)
+                    or getattr(reason, "reason", None)
+                    or type(reason).__name__
+                )
+        lines.append("Restrictions: " + "; ".join(parts))
+
+    if full is not None:
+        linked_chat_id = getattr(full, "linked_chat_id", None)
+        if linked_chat_id:
+            lines.append("Linked chat id: %s" % linked_chat_id)
+        slowmode = getattr(full, "slowmode_seconds", None)
+        if slowmode:
+            lines.append("Slow mode: %s seconds" % slowmode)
+        pinned_msg_id = getattr(full, "pinned_msg_id", None)
+        if pinned_msg_id:
+            lines.append("Pinned message id: %s" % pinned_msg_id)
+    if full_error:
+        lines.append("Full channel: unavailable (%s)" % full_error)
+
+    links = channel_invite_links(channel, full, invite_link)
+    lines.append("Invite links: " + (", ".join(links) if links else "none"))
+    return lines
+
+
+def is_channel_entity(entity):
+    if isinstance(entity, (Channel, Chat)):
+        return True
+    if isinstance(entity, User) or entity is None:
+        return False
+    return any(
+        hasattr(entity, attr)
+        for attr in (
+            "broadcast",
+            "megagroup",
+            "forum",
+            "usernames",
+            "username",
+            "participants_count",
+        )
+    )
+
+
 async def fetch_common_chats(user):
     chats = []
     seen = set()
@@ -1245,46 +1475,57 @@ async def fetch_common_chats(user):
     return chats
 
 
-async def resolve_user(target, buffer):
+async def resolve_entity(target, buffer, kind="user"):
+    label = target_label(target)
     try:
-        user = await client.get_entity(target)
+        entity = await client.get_entity(target)
     except errors.FloodWaitError as exc:
         post(notify, "flood wait: retry in %d seconds" % exc.seconds, buffer)
         return None
     except errors.UsernameNotOccupiedError:
-        user = user_from_cache_any(target)
-        if user is not None:
-            return user
-        post(notify, "user not found: %s" % target_label(target), buffer)
+        entity = user_from_cache_any(target)
+        if entity is not None:
+            return entity
+        post(notify, "%s not found: %s" % (kind, label), buffer)
         return None
     except errors.UsernameInvalidError:
-        post(notify, "invalid username: %s" % target_label(target), buffer)
+        post(notify, "invalid username: %s" % label, buffer)
         return None
     except errors.PeerIdInvalidError:
-        user = user_from_cache_any(target)
-        if user is not None:
-            return user
-        post(notify, "user not found: %s" % target_label(target), buffer)
+        entity = user_from_cache_any(target)
+        if entity is not None:
+            return entity
+        post(notify, "%s not found: %s" % (kind, label), buffer)
         return None
     except errors.PhoneNumberInvalidError:
-        post(notify, "invalid phone number: %s" % target_label(target), buffer)
+        if kind == "user":
+            post(notify, "invalid phone number: %s" % label, buffer)
+        else:
+            post(notify, "%s not found: %s" % (kind, label), buffer)
         return None
     except ValueError:
-        user = user_from_cache_any(target)
-        if user is not None:
-            return user
-        post(notify, "user not found: %s" % target_label(target), buffer)
+        entity = user_from_cache_any(target)
+        if entity is not None:
+            return entity
+        post(notify, "%s not found: %s" % (kind, label), buffer)
         return None
     except Exception as exc:
-        user = user_from_cache_any(target)
-        if user is not None:
-            return user
-        post(notify, "user lookup failed: %s" % exc, buffer)
+        entity = user_from_cache_any(target)
+        if entity is not None:
+            return entity
+        post(notify, "%s lookup failed: %s" % (kind, exc), buffer)
         return None
-    if not isinstance(user, User):
+    return entity
+
+
+async def resolve_user(target, buffer):
+    entity = await resolve_entity(target, buffer, kind="user")
+    if entity is None:
+        return None
+    if not isinstance(entity, User):
         post(notify, "%s is not a user" % target_label(target), buffer)
         return None
-    return user
+    return entity
 
 
 def user_from_cache(target):
@@ -1316,9 +1557,16 @@ def user_from_cache_any(target):
 
 
 async def lookup_user(username, buffer):
-    user = await resolve_user(username, buffer)
-    if user is None:
+    entity = await resolve_entity(username, buffer, kind="user")
+    if entity is None:
         return
+    if is_channel_entity(entity):
+        await show_channel_entity(entity, buffer, username=username)
+        return
+    if not isinstance(entity, User):
+        post(notify, "%s is not a user" % target_label(username), buffer)
+        return
+    user = entity
     full = None
     full_error = None
     try:
@@ -1372,6 +1620,216 @@ async def view_user_media(username, media_dir, buffer, all_photos):
         post(show_user_media, buffer, username, paths)
     except Exception as exc:
         post(notify, "profile media download failed: %s" % exc, buffer)
+
+
+async def fetch_channel_full(entity):
+    try:
+        if isinstance(entity, Chat):
+            request = GetFullChatRequest(chat_id=entity.id)
+        else:
+            request = GetFullChannelRequest(channel=entity)
+        result = await client(request)
+        full = getattr(result, "full_chat", None)
+        if full is None:
+            full = result
+        return full, None
+    except errors.FloodWaitError as exc:
+        return None, "flood wait: retry in %d seconds" % exc.seconds
+    except Exception as exc:
+        return None, str(exc)
+
+
+async def show_channel_entity(entity, buffer, username=None, invite_link=None):
+    full, full_error = await fetch_channel_full(entity)
+    post(
+        show_user_info,
+        buffer,
+        format_channel_info(
+            entity,
+            full,
+            username=username,
+            full_error=full_error,
+            invite_link=invite_link,
+        ),
+    )
+
+
+async def lookup_channel_invite(invite_hash, invite_link, buffer):
+    try:
+        result = await client(CheckChatInviteRequest(hash=invite_hash))
+    except errors.FloodWaitError as exc:
+        post(notify, "flood wait: retry in %d seconds" % exc.seconds, buffer)
+        return
+    except errors.InviteHashExpiredError:
+        post(notify, "invite link expired: %s" % invite_link, buffer)
+        return
+    except (errors.InviteHashInvalidError, errors.InviteHashEmptyError):
+        post(notify, "invalid invite link: %s" % invite_link, buffer)
+        return
+    except Exception as exc:
+        try:
+            entity = await client.get_entity(invite_link)
+        except Exception:
+            post(notify, "invite lookup failed: %s" % exc, buffer)
+            return
+        if isinstance(entity, User):
+            post(notify, "%s is not a channel" % target_label(invite_link), buffer)
+            return
+        await show_channel_entity(
+            entity,
+            buffer,
+            username=invite_link,
+            invite_link=invite_link,
+        )
+        return
+    chat = getattr(result, "chat", None)
+    if chat is not None:
+        if isinstance(chat, User):
+            post(notify, "%s is not a channel" % target_label(invite_link), buffer)
+            return
+        await show_channel_entity(
+            chat,
+            buffer,
+            username=invite_link,
+            invite_link=invite_link,
+        )
+        return
+    post(
+        show_user_info,
+        buffer,
+        format_channel_info(
+            result,
+            None,
+            username=invite_link,
+            invite_link=invite_link,
+            preview=result,
+        ),
+    )
+
+
+async def lookup_channel(target, buffer):
+    invite_hash, invite_link = parse_invite_link(target)
+    if invite_hash:
+        await lookup_channel_invite(invite_hash, invite_link, buffer)
+        return
+    username = normalize_username(target)
+    if not username:
+        post(notify, "channel not found: %s" % target_label(target), buffer)
+        return
+    entity = await resolve_entity(username, buffer, kind="channel")
+    if entity is None:
+        return
+    if isinstance(entity, User):
+        post(notify, "%s is not a channel" % target_label(username), buffer)
+        return
+    await show_channel_entity(entity, buffer, username=username)
+
+
+def joined_chat_from_updates(result):
+    chats = getattr(result, "chats", None) or ()
+    for chat in chats:
+        if getattr(chat, "title", None):
+            return chat
+    return None
+
+
+async def join_invite(invite_hash, invite_link, buffer):
+    before_ids = set(worker_chat_titles)
+    try:
+        result = await client(ImportChatInviteRequest(hash=invite_hash))
+    except errors.UserAlreadyParticipantError:
+        post(notify, "already joined %s" % invite_link, buffer)
+        return
+    except errors.InviteRequestSentError:
+        post(notify, "join request sent: %s" % invite_link, buffer)
+        return
+    except errors.InviteHashExpiredError:
+        post(notify, "invite link expired: %s" % invite_link, buffer)
+        return
+    except (errors.InviteHashInvalidError, errors.InviteHashEmptyError):
+        post(notify, "invalid invite link: %s" % invite_link, buffer)
+        return
+    except (errors.ChannelsTooMuchError, errors.UserChannelsTooMuchError):
+        post(notify, "too many channels joined", buffer)
+        return
+    except errors.UserBannedInChannelError:
+        post(notify, "cannot join %s: banned" % invite_link, buffer)
+        return
+    except errors.FloodWaitError as exc:
+        post(notify, "flood wait: retry in %d seconds" % exc.seconds, buffer)
+        return
+    except Exception as exc:
+        post(notify, "join failed: %s" % exc, buffer)
+        return
+    chat = joined_chat_from_updates(result)
+    chat_id = getattr(chat, "id", None) if chat is not None else None
+    title = entity_name(chat) if chat is not None else None
+    try:
+        await load_dialogs()
+    except Exception as exc:
+        post(notify, "chat list refresh failed: %s" % exc, buffer)
+    if chat_id is not None and worker_chat_titles.get(chat_id):
+        title = worker_chat_titles[chat_id]
+    if not title:
+        new_ids = [
+            cid for cid in worker_chat_titles if cid not in before_ids
+        ]
+        if len(new_ids) == 1:
+            title = worker_chat_titles[new_ids[0]]
+    post(notify, "joined %s" % (title or invite_link), buffer)
+
+
+async def join_channel(target, buffer):
+    invite_hash, invite_link = parse_invite_link(target)
+    if invite_hash:
+        await join_invite(invite_hash, invite_link, buffer)
+        return
+    username = normalize_username(target)
+    if not username:
+        post(notify, "channel not found: %s" % target_label(target), buffer)
+        return
+    entity = await resolve_entity(username, buffer, kind="channel")
+    if entity is None:
+        return
+    if isinstance(entity, User):
+        post(notify, "%s is not a channel" % target_label(username), buffer)
+        return
+    title = entity_name(entity)
+    try:
+        await client(JoinChannelRequest(channel=entity))
+    except errors.UserAlreadyParticipantError:
+        post(notify, "already joined %s" % title, buffer)
+        return
+    except errors.InviteRequestSentError:
+        post(notify, "join request sent: %s" % title, buffer)
+        return
+    except errors.ChannelPrivateError:
+        post(
+            notify,
+            "cannot join private channel: %s" % target_label(username),
+            buffer,
+        )
+        return
+    except (errors.ChannelsTooMuchError, errors.UserChannelsTooMuchError):
+        post(notify, "too many channels joined", buffer)
+        return
+    except errors.UserBannedInChannelError:
+        post(notify, "cannot join %s: banned" % title, buffer)
+        return
+    except errors.FloodWaitError as exc:
+        post(notify, "flood wait: retry in %d seconds" % exc.seconds, buffer)
+        return
+    except Exception as exc:
+        post(notify, "join failed: %s" % exc, buffer)
+        return
+    try:
+        await load_dialogs()
+    except Exception as exc:
+        post(notify, "chat list refresh failed: %s" % exc, buffer)
+    entity_id = getattr(entity, "id", None)
+    if entity_id is not None and worker_chat_titles.get(entity_id):
+        title = worker_chat_titles[entity_id]
+    post(notify, "joined %s" % title, buffer)
 
 
 async def connect_client(api_id, api_hash, session):
@@ -1564,7 +2022,17 @@ def show_user_info(buffer, lines):
 def target_label(value):
     """Label for a lookup target; do not prefix '@' to phone numbers or IDs."""
     value = value.strip()
-    if value.startswith("+") or value.isdigit():
+    lowered = value.lower()
+    if value.startswith(("+", "-")) or value.isdigit():
+        return value
+    if lowered.startswith((
+        "http://",
+        "https://",
+        "t.me/",
+        "telegram.me/",
+        "telegram.dog/",
+        "tg://",
+    )):
         return value
     return "@%s" % value
 
@@ -1572,12 +2040,61 @@ def target_label(value):
 def normalize_username(value):
     value = value.strip()
     lowered = value.lower()
-    for prefix in ("https://t.me/", "http://t.me/", "t.me/"):
+    for prefix in (
+        "https://t.me/",
+        "http://t.me/",
+        "https://telegram.me/",
+        "http://telegram.me/",
+        "https://telegram.dog/",
+        "http://telegram.dog/",
+        "t.me/",
+        "telegram.me/",
+        "telegram.dog/",
+    ):
         if lowered.startswith(prefix):
             value = value[len(prefix):]
             break
     value = value.split("/", 1)[0].split("?", 1)[0].strip().lstrip("@")
     return value
+
+
+def parse_invite_link(value):
+    """Return (hash, canonical link) for private invite links, else (None, None)."""
+    raw = value.strip()
+    if not raw:
+        return None, None
+    lowered = raw.lower()
+    invite_hash = None
+    if lowered.startswith("tg://join"):
+        query = raw.split("?", 1)[1] if "?" in raw else ""
+        for part in query.split("&"):
+            key, _, val = part.partition("=")
+            if key.lower() == "invite":
+                invite_hash = val.strip()
+                break
+    else:
+        rest = raw
+        for prefix in ("https://", "http://"):
+            if rest.lower().startswith(prefix):
+                rest = rest[len(prefix):]
+                break
+        rest_low = rest.lower()
+        for host in ("t.me/", "telegram.me/", "telegram.dog/"):
+            if rest_low.startswith(host):
+                rest = rest[len(host):]
+                break
+        rest = rest.split("?", 1)[0].split("#", 1)[0].strip()
+        if rest.startswith("+"):
+            invite_hash = rest[1:].strip("/")
+        elif rest.lower().startswith("joinchat/"):
+            invite_hash = rest[len("joinchat/"):].strip("/")
+        elif raw.startswith("+"):
+            invite_hash = raw[1:].strip("/")
+        elif lowered.startswith("joinchat/"):
+            invite_hash = raw[len("joinchat/"):].strip("/")
+    if not invite_hash:
+        return None, None
+    return invite_hash, "https://t.me/+%s" % invite_hash
 
 
 def command_user(arg, buffer=""):
@@ -1604,6 +2121,31 @@ def command_user(arg, buffer=""):
         )
     else:
         schedule(lookup_user(target, buffer))
+
+
+def command_channel(arg, buffer=""):
+    target = arg.strip()
+    if not target:
+        notify(
+            "usage: /tg channel <@username|invite-link|id>",
+            buffer,
+        )
+        return
+    if worker is None or not worker.is_alive():
+        notify("not connected (use /tg login or /tg reconnect)", buffer)
+        return
+    schedule(lookup_channel(target, buffer))
+
+
+def command_join(arg, buffer=""):
+    target = arg.strip()
+    if not target:
+        notify("usage: /tg join <invite-link|@username>", buffer)
+        return
+    if worker is None or not worker.is_alive():
+        notify("not connected (use /tg login or /tg reconnect)", buffer)
+        return
+    schedule(join_channel(target, buffer))
 
 
 def input_cb(data, buffer, input_data):
@@ -1837,6 +2379,10 @@ def command_cb(data, buffer, args):
         command_open(arg, buffer)
     elif sub == "user":
         command_user(arg, buffer)
+    elif sub in ("channel", "info"):
+        command_channel(arg, buffer)
+    elif sub == "join":
+        command_join(arg, buffer)
     elif sub == "reply":
         command_reply(arg, buffer)
     elif sub == "delete":
@@ -1941,6 +2487,9 @@ def init():
         "user: look up a user by @username, phone number or user id\n"
         "  (usernames, bio, common groups, flags, location/country)\n"
         "  add photo to open the current profile photo, or media for all profile photos\n"
+        "channel: show channel/group info (description, invite links, members, flags)\n"
+        "  by @username, public link, private invite link, or chat id\n"
+        "join: join a channel/group by private invite link or @username\n"
         "reply: reply to message #id in current chat buffer\n"
         "delete: delete message #id for everyone (needs permission in groups)\n"
         "file: send local file (images as photos, other files as documents)\n"
@@ -1949,7 +2498,8 @@ def init():
         "read receipts: sent messages show [read up to #id] when the other side reads them\n"
         "status: show connection status; reconnect: disconnect and reconnect",
         "login || code || password || list || open %(telegram_chats) || user || "
-        "reply || delete || file || view || get || download || status || reconnect",
+        "channel || info || join || reply || delete || file || view || get || "
+        "download || status || reconnect",
         "command_cb",
         "",
     )

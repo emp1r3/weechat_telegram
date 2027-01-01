@@ -76,6 +76,8 @@ Or set the `phone` option above and use `/tg login` without an argument.
 /tg list [filter]
 /tg open <id|title>
 /tg user <@username|+phone|id> [photo|media]
+/tg channel <@username|invite-link|id>
+/tg join <invite-link|@username>
 /tg reply <message-id> <text>
 /tg delete <message-id>
 /tg file <local-file>
@@ -92,6 +94,11 @@ numeric user id. Add `photo` to download and open the current profile photo, or
 `media` to download and open all profile photos (saved under `media_dir`).
 Senders without a public username are shown in messages as `Name (id: 123)` so
 their numeric id can be copied for `/tg user <id>`.
+
+`/tg channel <@username|invite-link|id>` shows channel or group information
+including description, usernames, invite links, member count and flags.
+`/tg join <invite-link|@username>` joins a channel or group and refreshes
+`/tg list`.
 
 Forum groups have a parent group buffer plus separate buffers for each topic
 below it. The parent buffer is not a message target. Topic ids in `/tg list` and
