@@ -136,6 +136,7 @@ own_echoes = {}            # (chat_id, message_id) -> time, avoids duplicate ech
 recent_deletes = {}        # (chat_id, message_id) -> time, avoids duplicate notices
 message_cache = {}         # chat_id -> {message_id: (out, author, summary) or None}
 user_cache = {}            # user_id -> User entity, learned from messages
+user_cache_by_username = {}  # lowercase username -> user_id, learned from messages
 MESSAGE_CACHE_LIMIT = 500
 USER_CACHE_LIMIT = 500
 REPLY_QUOTE_LIMIT = 60
@@ -349,6 +350,10 @@ def cache_put_user(user_id, user):
     if user_id is None:
         return
     user_cache[user_id] = user
+    # Also index by username(s) so /tg user @name can resolve from cache
+    # when get_entity cannot (e.g. user is not a contact).
+    for name in entity_username_entries(user):
+        user_cache_by_username.setdefault(name[0].lower(), user_id)
     if len(user_cache) > USER_CACHE_LIMIT:
         for old_key in list(user_cache)[: len(user_cache) - USER_CACHE_LIMIT]:
             user_cache.pop(old_key, None)
@@ -1247,13 +1252,16 @@ async def resolve_user(target, buffer):
         post(notify, "flood wait: retry in %d seconds" % exc.seconds, buffer)
         return None
     except errors.UsernameNotOccupiedError:
+        user = user_from_cache_any(target)
+        if user is not None:
+            return user
         post(notify, "user not found: %s" % target_label(target), buffer)
         return None
     except errors.UsernameInvalidError:
         post(notify, "invalid username: %s" % target_label(target), buffer)
         return None
     except errors.PeerIdInvalidError:
-        user = user_from_cache(target)
+        user = user_from_cache_any(target)
         if user is not None:
             return user
         post(notify, "user not found: %s" % target_label(target), buffer)
@@ -1262,13 +1270,13 @@ async def resolve_user(target, buffer):
         post(notify, "invalid phone number: %s" % target_label(target), buffer)
         return None
     except ValueError:
-        user = user_from_cache(target)
+        user = user_from_cache_any(target)
         if user is not None:
             return user
         post(notify, "user not found: %s" % target_label(target), buffer)
         return None
     except Exception as exc:
-        user = user_from_cache(target)
+        user = user_from_cache_any(target)
         if user is not None:
             return user
         post(notify, "user lookup failed: %s" % exc, buffer)
@@ -1286,6 +1294,25 @@ def user_from_cache(target):
     except (TypeError, ValueError):
         return None
     return user_cache.get(uid)
+
+
+def user_from_cache_by_username(target):
+    """Look up a previously seen sender by username from cache."""
+    username = target.strip().lstrip("@").lower()
+    if not username:
+        return None
+    user_id = user_cache_by_username.get(username)
+    if user_id is None:
+        return None
+    return user_cache.get(user_id)
+
+
+def user_from_cache_any(target):
+    """Look up a previously seen sender by numeric id or username from cache."""
+    user = user_from_cache(target)
+    if user is not None:
+        return user
+    return user_from_cache_by_username(target)
 
 
 async def lookup_user(username, buffer):
