@@ -99,8 +99,8 @@ DEFAULTS = {
 
 COMMAND_USAGE = (
     "login [phone] | code <code> | password <pw> | list [filter] | "
-    "open <id|title> | user <@username> [photo|media] | reply <id> <text> | "
-    "delete <id> | file <path> | view <id> | status | reconnect"
+    "open <id|title> | user <@username|+phone|id> [photo|media] | "
+    "reply <id> <text> | delete <id> | file <path> | view <id> | status | reconnect"
 )
 
 # Worker -> main thread queue. The Telethon thread must never call weechat.*.
@@ -1006,7 +1006,7 @@ def format_user_info(
     common_error=None,
 ):
     requested = username or entity_username(user)
-    lines = ["User info for @%s:" % requested] if requested else ["User info:"]
+    lines = ["User info for %s:" % target_label(requested)] if requested else ["User info:"]
     user_id = getattr(user, "id", None)
     lines.append("ID: %s" % (user_id if user_id is not None else "?"))
     lines.append("Name: %s" % entity_name(user))
@@ -1220,26 +1220,32 @@ async def fetch_common_chats(user):
     return chats
 
 
-async def resolve_user(username, buffer):
+async def resolve_user(target, buffer):
     try:
-        user = await client.get_entity(username)
+        user = await client.get_entity(target)
     except errors.FloodWaitError as exc:
         post(notify, "flood wait: retry in %d seconds" % exc.seconds, buffer)
         return None
     except errors.UsernameNotOccupiedError:
-        post(notify, "user not found: @%s" % username, buffer)
+        post(notify, "user not found: %s" % target_label(target), buffer)
         return None
     except errors.UsernameInvalidError:
-        post(notify, "invalid username: @%s" % username, buffer)
+        post(notify, "invalid username: %s" % target_label(target), buffer)
+        return None
+    except errors.PeerIdInvalidError:
+        post(notify, "user not found: %s" % target_label(target), buffer)
+        return None
+    except errors.PhoneNumberInvalidError:
+        post(notify, "invalid phone number: %s" % target_label(target), buffer)
         return None
     except ValueError:
-        post(notify, "user not found: @%s" % username, buffer)
+        post(notify, "user not found: %s" % target_label(target), buffer)
         return None
     except Exception as exc:
         post(notify, "user lookup failed: %s" % exc, buffer)
         return None
     if not isinstance(user, User):
-        post(notify, "@%s is not a user" % username, buffer)
+        post(notify, "%s is not a user" % target_label(target), buffer)
         return None
     return user
 
@@ -1490,6 +1496,14 @@ def show_user_info(buffer, lines):
         notify(line, buffer)
 
 
+def target_label(value):
+    """Label for a lookup target; do not prefix '@' to phone numbers or IDs."""
+    value = value.strip()
+    if value.startswith("+") or value.isdigit():
+        return value
+    return "@%s" % value
+
+
 def normalize_username(value):
     value = value.strip()
     lowered = value.lower()
@@ -1503,10 +1517,10 @@ def normalize_username(value):
 
 def command_user(arg, buffer=""):
     parts = arg.strip().split()
-    username = normalize_username(parts[0]) if parts else ""
+    target = normalize_username(parts[0]) if parts else ""
     mode = parts[1].lower() if len(parts) > 1 else ""
-    if not username or mode not in ("", "photo", "media", "photos"):
-        notify("usage: /tg user <@username> [photo|media]", buffer)
+    if not target or mode not in ("", "photo", "media", "photos"):
+        notify("usage: /tg user <@username|+phone|id> [photo|media]", buffer)
         return
     if worker is None or not worker.is_alive():
         notify("not connected (use /tg login or /tg reconnect)", buffer)
@@ -1517,14 +1531,14 @@ def command_user(arg, buffer=""):
         )
         schedule(
             view_user_media(
-                username,
+                target,
                 media_dir,
                 buffer,
                 all_photos=mode in ("media", "photos"),
             )
         )
     else:
-        schedule(lookup_user(username, buffer))
+        schedule(lookup_user(target, buffer))
 
 
 def input_cb(data, buffer, input_data):
@@ -1859,7 +1873,8 @@ def init():
         "login: request login code (phone as argument, or plugin option phone)\n"
         "code: submit login code; password: submit 2FA password\n"
         "list: list chats (optional filter); open: open chat buffer (loads history)\n"
-        "user: look up a user by @username (usernames, bio, common groups, flags)\n"
+        "user: look up a user by @username, phone number or user id\n"
+        "  (usernames, bio, common groups, flags, location/country)\n"
         "  add photo to open the current profile photo, or media for all profile photos\n"
         "reply: reply to message #id in current chat buffer\n"
         "delete: delete message #id for everyone (needs permission in groups)\n"
