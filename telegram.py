@@ -17,8 +17,11 @@ Everyday use:
     /tg list [filter]
     /tg open <id|title>
     /tg user <@username> [photo|media]
-    /tg channel <@username|invite-link|id>
+    /tg channel|info [@username|invite-link|id]
     /tg join <invite-link|@username>
+    /tg dm <@username|+phone|id> [message]
+    /tg leave [id|title]
+    /tg leave_delete [id|title]
     /tg reply <message-id> <text>
     /tg delete <message-id>
     /tg file <local-file>
@@ -65,12 +68,17 @@ import time
 import weechat
 from telethon import TelegramClient, errors, events, utils
 from telethon.tl.functions.channels import (
+    DeleteHistoryRequest as DeleteChannelHistoryRequest,
     GetForumTopicsRequest,
     GetFullChannelRequest,
     JoinChannelRequest,
+    LeaveChannelRequest,
 )
+from telethon.tl.functions.contacts import ResolvePhoneRequest
 from telethon.tl.functions.messages import (
     CheckChatInviteRequest,
+    DeleteChatUserRequest,
+    DeleteHistoryRequest,
     GetCommonChatsRequest,
     GetFullChatRequest,
     ImportChatInviteRequest,
@@ -81,6 +89,7 @@ from telethon.tl.types import (
     Channel,
     Chat,
     InputReplyToMessage,
+    InputUserSelf,
     MessageActionTopicCreate,
     MessageActionTopicEdit,
     PeerUser,
@@ -95,7 +104,7 @@ from telethon.tl.types import (
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.11"
+SCRIPT_VERSION = "0.15"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
@@ -111,8 +120,10 @@ DEFAULTS = {
 COMMAND_USAGE = (
     "login [phone] | code <code> | password <pw> | list [filter] | "
     "open <id|title> | user <@username|+phone|id> [photo|media] | "
-    "channel <@username|invite-link|id> | join <invite-link|@username> | "
-    "reply <id> <text> | delete <id> | file <path> | view <id> | status | reconnect"
+    "channel|info [@username|invite-link|id] | join <invite-link|@username> | "
+    "dm <@username|+phone|id> [message] | leave [id|title] | "
+    "leave_delete [id|title] | reply <id> <text> | delete <id> | file <path> | "
+    "view <id> | status | reconnect"
 )
 
 # Worker -> main thread queue. The Telethon thread must never call weechat.*.
@@ -140,6 +151,7 @@ pending_phone = None
 pending_code_hash = None
 me_id = None
 worker_chat_titles = {}    # chat_id -> title
+worker_entities = {}       # chat_id -> User/Chat/Channel entity
 worker_forum_chats = set()
 worker_forum_topics = {}   # forum chat_id -> {topic_id: title}
 worker_topics_loaded = set()
@@ -581,9 +593,10 @@ def apply_forum_topics(chat_id, topics):
 
 
 async def load_dialogs():
-    global worker_chat_titles, worker_forum_chats
+    global worker_chat_titles, worker_entities, worker_forum_chats
     items = []
     forum_ids = []
+    entities = {}
     async for dialog in client.iter_dialogs():
         title = (
             "Saved Messages"
@@ -592,9 +605,14 @@ async def load_dialogs():
         )
         items.append((dialog.id, title))
         entity = getattr(dialog, "entity", None)
+        if entity is not None:
+            entities[dialog.id] = entity
+        if isinstance(entity, User):
+            cache_put_user(entity.id, entity)
         if getattr(entity, "forum", False) or getattr(dialog, "forum", False):
             forum_ids.append(dialog.id)
     worker_chat_titles = dict(items)
+    worker_entities = entities
     worker_forum_chats = set(forum_ids)
     worker_forum_topics.clear()
     worker_topics_loaded.clear()
@@ -904,6 +922,7 @@ async def handle_message(event, edit=False):
         except Exception:
             chat = None
         if chat is not None:
+            worker_entities[chat_id] = chat
             name = chat_title(chat_id, chat)
             if name:
                 worker_chat_titles[chat_id] = name
@@ -1475,16 +1494,70 @@ async def fetch_common_chats(user):
     return chats
 
 
+def is_phone_target(value):
+    value = value.strip()
+    if not value.startswith("+"):
+        return False
+    digits = value[1:].replace(" ", "").replace("-", "")
+    return digits.isdigit() and len(digits) >= 5
+
+
+async def resolve_phone_entity(phone, buffer):
+    label = target_label(phone)
+    try:
+        result = await client(ResolvePhoneRequest(phone=phone))
+    except errors.FloodWaitError as exc:
+        post(notify, "flood wait: retry in %d seconds" % exc.seconds, buffer)
+        return None
+    except errors.PhoneNumberInvalidError:
+        post(notify, "invalid phone number: %s" % label, buffer)
+        return None
+    except errors.PhoneNumberUnoccupiedError:
+        post(notify, "user not found: %s" % label, buffer)
+        return None
+    except Exception as exc:
+        post(notify, "user lookup failed: %s" % exc, buffer)
+        return None
+    if isinstance(result, User):
+        return result
+    users = list(getattr(result, "users", None) or [])
+    peer = getattr(result, "peer", None)
+    peer_user_id = getattr(peer, "user_id", None)
+    if peer_user_id is not None:
+        for user in users:
+            if getattr(user, "id", None) == peer_user_id:
+                return user
+    for user in users:
+        if isinstance(user, User):
+            return user
+    if users:
+        return users[0]
+    chats = list(getattr(result, "chats", None) or [])
+    if chats:
+        return chats[0]
+    post(notify, "user not found: %s" % label, buffer)
+    return None
+
+
 async def resolve_entity(target, buffer, kind="user"):
     label = target_label(target)
+
+    async def cached_or_phone():
+        entity = user_from_cache_any(target)
+        if entity is not None:
+            return entity, True
+        if kind == "user" and is_phone_target(target):
+            return await resolve_phone_entity(target, buffer), True
+        return None, False
+
     try:
         entity = await client.get_entity(target)
     except errors.FloodWaitError as exc:
         post(notify, "flood wait: retry in %d seconds" % exc.seconds, buffer)
         return None
     except errors.UsernameNotOccupiedError:
-        entity = user_from_cache_any(target)
-        if entity is not None:
+        entity, handled = await cached_or_phone()
+        if handled:
             return entity
         post(notify, "%s not found: %s" % (kind, label), buffer)
         return None
@@ -1492,8 +1565,8 @@ async def resolve_entity(target, buffer, kind="user"):
         post(notify, "invalid username: %s" % label, buffer)
         return None
     except errors.PeerIdInvalidError:
-        entity = user_from_cache_any(target)
-        if entity is not None:
+        entity, handled = await cached_or_phone()
+        if handled:
             return entity
         post(notify, "%s not found: %s" % (kind, label), buffer)
         return None
@@ -1504,14 +1577,14 @@ async def resolve_entity(target, buffer, kind="user"):
             post(notify, "%s not found: %s" % (kind, label), buffer)
         return None
     except ValueError:
-        entity = user_from_cache_any(target)
-        if entity is not None:
+        entity, handled = await cached_or_phone()
+        if handled:
             return entity
         post(notify, "%s not found: %s" % (kind, label), buffer)
         return None
     except Exception as exc:
-        entity = user_from_cache_any(target)
-        if entity is not None:
+        entity, handled = await cached_or_phone()
+        if handled:
             return entity
         post(notify, "%s lookup failed: %s" % (kind, exc), buffer)
         return None
@@ -1725,6 +1798,18 @@ async def lookup_channel(target, buffer):
     await show_channel_entity(entity, buffer, username=username)
 
 
+async def lookup_channel_by_id(chat_id, buffer):
+    entity = worker_entities.get(chat_id)
+    if entity is None:
+        entity = await resolve_entity(str(chat_id), buffer, kind="channel")
+        if entity is None:
+            return
+    if isinstance(entity, User):
+        post(notify, "%s is not a channel" % chat_id, buffer)
+        return
+    await show_channel_entity(entity, buffer)
+
+
 def joined_chat_from_updates(result):
     chats = getattr(result, "chats", None) or ()
     for chat in chats:
@@ -1830,6 +1915,172 @@ async def join_channel(target, buffer):
     if entity_id is not None and worker_chat_titles.get(entity_id):
         title = worker_chat_titles[entity_id]
     post(notify, "joined %s" % title, buffer)
+
+
+async def open_direct_message(target, message_text, buffer):
+    entity = await resolve_entity(target, buffer, kind="user")
+    if entity is None:
+        return
+    if not isinstance(entity, User):
+        post(notify, "%s is not a user" % target_label(target), buffer)
+        return
+    user = entity
+    cache_put_user(user.id, user)
+    worker_entities[user.id] = user
+    title = entity_name(user) or target_label(target)
+    worker_chat_titles[user.id] = title
+    post(open_dm_buffer, user.id, title, message_text or "")
+
+
+async def leave_entity(entity, chat_id, title, buffer, delete_history=False):
+    ident = getattr(entity, "id", None) if entity is not None else None
+    if ident is None:
+        ident = chat_id
+    if isinstance(entity, Channel) or (
+        entity is not None
+        and not isinstance(entity, (Chat, User))
+        and (
+            getattr(entity, "broadcast", False)
+            or getattr(entity, "megagroup", False)
+            or getattr(entity, "forum", False)
+        )
+    ):
+        request = LeaveChannelRequest(channel=entity)
+        kind = "channel"
+    elif isinstance(entity, Chat):
+        request = DeleteChatUserRequest(
+            chat_id=entity.id,
+            user_id=InputUserSelf(),
+        )
+        kind = "chat"
+    elif isinstance(entity, User):
+        request = DeleteHistoryRequest(peer=entity, max_id=0, revoke=False)
+        kind = "dm"
+    elif isinstance(ident, int) and ident > 0:
+        request = DeleteHistoryRequest(
+            peer=entity if entity is not None else ident,
+            max_id=0,
+            revoke=False,
+        )
+        kind = "dm"
+    elif str(ident).startswith("-100"):
+        request = LeaveChannelRequest(
+            channel=entity if entity is not None else ident
+        )
+        kind = "channel"
+    else:
+        request = DeleteChatUserRequest(
+            chat_id=ident,
+            user_id=InputUserSelf(),
+        )
+        kind = "chat"
+
+    try:
+        await client(request)
+    except errors.UserNotParticipantError:
+        post(notify, "not a member of %s" % title, buffer)
+        return
+    except errors.ChannelPrivateError:
+        post(notify, "already left %s" % title, buffer)
+        return
+    except errors.FloodWaitError as exc:
+        post(notify, "flood wait: retry in %d seconds" % exc.seconds, buffer)
+        return
+    except (
+        errors.ChatIdInvalidError,
+        errors.ChannelInvalidError,
+        errors.PeerIdInvalidError,
+        errors.UsernameNotOccupiedError,
+        ValueError,
+    ) as exc:
+        if kind == "dm":
+            post(notify, "DM not found: %s" % title, buffer)
+        else:
+            post(notify, "chat not found: %s" % title, buffer)
+        return
+    except Exception as exc:
+        post(notify, "leave failed: %s" % exc, buffer)
+        return
+
+    history_error = None
+    if delete_history and kind in ("channel", "chat"):
+        peer = entity if entity is not None else ident
+        try:
+            if kind == "channel":
+                await client(
+                    DeleteChannelHistoryRequest(channel=peer, max_id=0)
+                )
+            else:
+                await client(
+                    DeleteHistoryRequest(peer=peer, max_id=0, revoke=False)
+                )
+        except errors.FloodWaitError as exc:
+            history_error = "flood wait: retry in %d seconds" % exc.seconds
+        except Exception as exc:
+            history_error = str(exc)
+
+    try:
+        await load_dialogs()
+    except Exception as exc:
+        post(notify, "chat list refresh failed: %s" % exc, buffer)
+    for key in list(message_cache):
+        if base_chat_id(key) == ident:
+            message_cache.pop(key, None)
+    worker_entities.pop(ident, None)
+    worker_chat_titles.pop(ident, None)
+    worker_forum_chats.discard(ident)
+    worker_forum_topics.pop(ident, None)
+    worker_topics_loaded.discard(ident)
+    worker_topics_loading.discard(ident)
+    post(remove_left_chat, ident)
+    if history_error:
+        post(
+            notify,
+            "left %s, history delete failed: %s" % (title, history_error),
+            buffer,
+        )
+    else:
+        post(notify, "left %s" % title, buffer)
+
+
+async def leave_chat(chat_id, title, buffer, delete_history=False):
+    entity = worker_entities.get(chat_id)
+    if entity is None:
+        getter = getattr(client, "get_entity", None)
+        if getter is not None:
+            try:
+                entity = await getter(chat_id)
+            except errors.FloodWaitError as exc:
+                post(
+                    notify,
+                    "flood wait: retry in %d seconds" % exc.seconds,
+                    buffer,
+                )
+                return
+            except Exception:
+                entity = None
+    await leave_entity(
+        entity, chat_id, title, buffer, delete_history=delete_history
+    )
+
+
+async def leave_target(target, title, buffer, delete_history=False):
+    entity = await resolve_entity(target, buffer, kind="chat")
+    if entity is None:
+        return
+    title = (
+        getattr(entity, "title", None)
+        or entity_name(entity)
+        or title
+        or target
+    )
+    await leave_entity(
+        entity,
+        getattr(entity, "id", target),
+        title,
+        buffer,
+        delete_history=delete_history,
+    )
 
 
 async def connect_client(api_id, api_hash, session):
@@ -1944,6 +2195,27 @@ def ensure_topic_buffers(chat_id):
     for topic_id in main_forum_topics.get(chat_id) or {}:
         key = (chat_id, topic_id)
         ensure_buffer(key, chats.get(key))
+
+
+def remove_left_chat(chat_id):
+    keys = [key for key in list(chats) if base_chat_id(key) == chat_id]
+    for key in keys:
+        chats.pop(key, None)
+        if key in chat_order:
+            chat_order.remove(key)
+        history_loaded.discard(key)
+        buffer = buffers.pop(key, None)
+        if buffer:
+            buffer_chats.pop(buffer, None)
+            close = getattr(weechat, "buffer_close", None)
+            if close:
+                try:
+                    close(buffer)
+                except Exception:
+                    pass
+    forum_chat_ids.discard(chat_id)
+    main_forum_topics.pop(chat_id, None)
+    main_topics_loaded.discard(chat_id)
 
 
 def active_chat_key(buffer):
@@ -2126,10 +2398,17 @@ def command_user(arg, buffer=""):
 def command_channel(arg, buffer=""):
     target = arg.strip()
     if not target:
-        notify(
-            "usage: /tg channel <@username|invite-link|id>",
-            buffer,
-        )
+        chat_key = buffer_chats.get(buffer)
+        if chat_key is None:
+            notify(
+                "usage: /tg channel <@username|invite-link|id>",
+                buffer,
+            )
+            return
+        if worker is None or not worker.is_alive():
+            notify("not connected (use /tg login or /tg reconnect)", buffer)
+            return
+        schedule(lookup_channel_by_id(base_chat_id(chat_key), buffer))
         return
     if worker is None or not worker.is_alive():
         notify("not connected (use /tg login or /tg reconnect)", buffer)
@@ -2146,6 +2425,112 @@ def command_join(arg, buffer=""):
         notify("not connected (use /tg login or /tg reconnect)", buffer)
         return
     schedule(join_channel(target, buffer))
+
+
+def open_dm_buffer(user_id, title, message_text=""):
+    title = title or str(user_id)
+    if user_id not in chats:
+        chats[user_id] = title
+        chat_order.append(user_id)
+    elif not chats.get(user_id):
+        chats[user_id] = title
+    buffer = ensure_buffer(user_id, chats.get(user_id) or title)
+    if buffer:
+        weechat.buffer_set(buffer, "display", "1")
+    if (
+        user_id not in history_loaded
+        and worker is not None
+        and worker.is_alive()
+    ):
+        history_loaded.add(user_id)
+        try:
+            limit = int(option("history") or 0)
+        except ValueError:
+            limit = 20
+        if limit > 0:
+            schedule(load_history(user_id, limit))
+    if message_text and worker is not None and worker.is_alive():
+        schedule(send_message(user_id, message_text))
+
+
+def command_dm(arg, buffer=""):
+    parts = arg.strip().split(None, 1)
+    if not parts:
+        notify(
+            "usage: /tg dm <@username|+phone|id> [message]",
+            buffer,
+        )
+        return
+    target = normalize_username(parts[0])
+    message_text = parts[1].strip() if len(parts) > 1 else ""
+    if not target:
+        notify(
+            "usage: /tg dm <@username|+phone|id> [message]",
+            buffer,
+        )
+        return
+    if worker is None or not worker.is_alive():
+        notify("not connected (use /tg login or /tg reconnect)", buffer)
+        return
+    schedule(open_direct_message(target, message_text, buffer))
+
+
+def command_leave(arg, buffer="", delete_history=False):
+    command_name = "leave_delete" if delete_history else "leave"
+    query = arg.strip()
+    if not query:
+        chat_key = buffer_chats.get(buffer)
+        if chat_key is None:
+            notify("not in a telegram buffer", buffer)
+            return
+        chat_id = base_chat_id(chat_key)
+        title = chats.get(chat_id) or chats.get(chat_key) or str(chat_id)
+        if worker is None or not worker.is_alive():
+            notify("not connected (use /tg login or /tg reconnect)", buffer)
+            return
+        schedule(
+            leave_chat(chat_id, title, buffer, delete_history=delete_history)
+        )
+        return
+
+    if chats:
+        matches = match_chats(query)
+        base_ids = []
+        for key in matches:
+            base_id = base_chat_id(key)
+            if base_id not in base_ids:
+                base_ids.append(base_id)
+        if len(base_ids) > 1:
+            notify("ambiguous, use id:", buffer)
+            command_list(query, buffer)
+            return
+        if base_ids:
+            chat_id = base_ids[0]
+            title = (
+                chats.get(chat_id)
+                or chats.get(matches[0])
+                or str(chat_id)
+            )
+            if worker is None or not worker.is_alive():
+                notify("not connected (use /tg login or /tg reconnect)", buffer)
+                return
+            schedule(
+                leave_chat(
+                    chat_id, title, buffer, delete_history=delete_history
+                )
+            )
+            return
+
+    if worker is None or not worker.is_alive():
+        notify("not connected (use /tg login or /tg reconnect)", buffer)
+        return
+    target = normalize_username(query)
+    if not target:
+        notify("usage: /tg %s [id|title]" % command_name, buffer)
+        return
+    schedule(
+        leave_target(target, query, buffer, delete_history=delete_history)
+    )
 
 
 def input_cb(data, buffer, input_data):
@@ -2383,6 +2768,12 @@ def command_cb(data, buffer, args):
         command_channel(arg, buffer)
     elif sub == "join":
         command_join(arg, buffer)
+    elif sub == "dm":
+        command_dm(arg, buffer)
+    elif sub == "leave":
+        command_leave(arg, buffer)
+    elif sub == "leave_delete":
+        command_leave(arg, buffer, delete_history=True)
     elif sub == "reply":
         command_reply(arg, buffer)
     elif sub == "delete":
@@ -2489,7 +2880,12 @@ def init():
         "  add photo to open the current profile photo, or media for all profile photos\n"
         "channel: show channel/group info (description, invite links, members, flags)\n"
         "  by @username, public link, private invite link, or chat id\n"
+        "  without argument, show info for the current channel/group buffer\n"
         "join: join a channel/group by private invite link or @username\n"
+        "dm: open a private chat by @username, phone number or user id\n"
+        "  optional text sends a message after opening\n"
+        "leave: leave channel/group or remove DM (current buffer or id/title)\n"
+        "leave_delete: leave and delete conversation history (current or id/title)\n"
         "reply: reply to message #id in current chat buffer\n"
         "delete: delete message #id for everyone (needs permission in groups)\n"
         "file: send local file (images as photos, other files as documents)\n"
@@ -2498,8 +2894,8 @@ def init():
         "read receipts: sent messages show [read up to #id] when the other side reads them\n"
         "status: show connection status; reconnect: disconnect and reconnect",
         "login || code || password || list || open %(telegram_chats) || user || "
-        "channel || info || join || reply || delete || file || view || get || "
-        "download || status || reconnect",
+        "channel || info || join || dm || leave || leave_delete || reply || "
+        "delete || file || view || get || download || status || reconnect",
         "command_cb",
         "",
     )
