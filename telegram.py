@@ -52,6 +52,8 @@ automatically when the buffer is active.
 
 New Telegram chat buffers are inserted after the last Telegram buffer, below
 the `telegram` root buffer (like IRC channels below their server buffer).
+Pressing Page Up at the top of a chat or topic buffer loads an older page of
+messages (the `history` option sets the page size).
 Forum groups show a parent group buffer plus one buffer per topic; `/tg list`
 and completion use ids like `-1001234567890/42` for topics, and topic 1 is
 General. The parent forum buffer lists topics but is not a message target.
@@ -104,7 +106,7 @@ from telethon.tl.types import (
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.15"
+SCRIPT_VERSION = "0.16"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
@@ -135,6 +137,13 @@ chat_order = []
 buffers = {}               # chat/topic key -> WeeChat buffer pointer
 buffer_chats = {}          # WeeChat buffer pointer -> chat/topic key
 history_loaded = set()     # chat/topic keys whose recent history was requested
+history_loading = set()    # chat/topic keys with a history request in flight
+history_oldest = {}        # chat/topic key -> oldest loaded message id
+history_exhausted = set()  # chat/topic keys with no older messages left
+display_lines = {}         # chat/topic key -> [(timestamp, tags, line)]
+pending_scroll = {}        # buffer -> remaining checks after a scroll-up command
+pending_top = set()        # buffers to scroll to top after the next redraw
+redrawing = 0              # >0 while a chat buffer is being re-rendered
 forum_chat_ids = set()     # forum group chat ids
 main_forum_topics = {}     # forum chat_id -> {topic_id: title}
 main_topics_loaded = set() # forum chat ids whose topic list is loaded
@@ -188,9 +197,20 @@ def option(name):
     return weechat.config_get_plugin(name)
 
 
+def history_limit():
+    try:
+        return int(option("history") or 0)
+    except ValueError:
+        return 20
+
+
 def notify(text, buffer=""):
     target = buffer or root_buffer or ""
-    weechat.prnt(target, "[telegram] %s" % text)
+    line = "[telegram] %s" % text
+    chat_key = buffer_chats.get(target)
+    if chat_key is not None:
+        display_lines.setdefault(chat_key, []).append((int(time.time()), "", line))
+    weechat.prnt(target, line)
 
 
 def post(fn, *args):
@@ -869,14 +889,22 @@ async def download_attachment(chat_key, message_id, media_dir, launch):
         post(notify, "download failed: %s" % exc)
 
 
-async def load_history(chat_key, limit):
+async def load_history(chat_key, limit, before_id=None, older=False):
     chat_id = base_chat_id(chat_key)
     topic_id = topic_id_of(chat_key)
     kwargs = {"reply_to": topic_id} if topic_id is not None else {}
+    if before_id is not None:
+        kwargs["offset_id"] = before_id
     try:
         messages = [
             m async for m in client.iter_messages(chat_id, limit=limit, **kwargs)
         ]
+        raw_count = len(messages)
+        if older and before_id is not None:
+            messages = [
+                m for m in messages
+                if getattr(m, "id", None) is None or m.id < before_id
+            ]
         ordered = list(reversed(messages))
         for message in ordered:
             await cache_message(chat_key, message)
@@ -906,9 +934,17 @@ async def load_history(chat_key, limit):
             line = await format_message(message, chat_key)
             if line:
                 lines.append((unix_time(message.date), line))
-        post(show_history, chat_key, lines)
+        oldest_id = min(
+            (
+                message.id for message in messages
+                if getattr(message, "id", None) is not None
+            ),
+            default=None,
+        )
+        exhausted = raw_count < limit
+        post(show_history, chat_key, lines, oldest_id, exhausted, older)
     except Exception as exc:
-        post(notify, "history failed: %s" % exc)
+        post(history_failed, chat_key, str(exc))
 
 
 async def handle_message(event, edit=False):
@@ -2204,9 +2240,15 @@ def remove_left_chat(chat_id):
         if key in chat_order:
             chat_order.remove(key)
         history_loaded.discard(key)
+        history_loading.discard(key)
+        history_oldest.pop(key, None)
+        history_exhausted.discard(key)
+        display_lines.pop(key, None)
         buffer = buffers.pop(key, None)
         if buffer:
             buffer_chats.pop(buffer, None)
+            pending_scroll.pop(buffer, None)
+            pending_top.discard(buffer)
             close = getattr(weechat, "buffer_close", None)
             if close:
                 try:
@@ -2237,6 +2279,7 @@ def show_line(chat_key, title, line, timestamp, tags):
     buffer = ensure_buffer(chat_key, title)
     if not buffer:
         return
+    display_lines.setdefault(chat_key, []).append((timestamp, tags, line))
     weechat.prnt_date_tags(buffer, timestamp, tags, line)
     if "notify_message" in tags and buffer == weechat.current_buffer():
         mark_read(chat_key)
@@ -2277,13 +2320,52 @@ def show_user_media(buffer, username, paths):
     open_media(paths[0], buffer)
 
 
-def show_history(chat_key, lines):
+def redraw_chat(chat_key):
+    global redrawing
     buffer = buffers.get(chat_key)
-    if buffer:
-        for timestamp, line in lines:
-            weechat.prnt_date_tags(
-                buffer, timestamp, "telegram,no_highlight,no_log", line
-            )
+    if not buffer:
+        return
+    redrawing += 1
+    try:
+        weechat.buffer_clear(buffer)
+        for timestamp, tags, line in display_lines.get(chat_key) or []:
+            weechat.prnt_date_tags(buffer, timestamp, tags, line)
+        if buffer == weechat.current_buffer():
+            # WeeChat only recalculates scroll state when the buffer is drawn,
+            # so scroll to the newly loaded older page on the next timer tick.
+            pending_top.add(buffer)
+    finally:
+        redrawing -= 1
+
+
+def show_history(chat_key, lines, oldest_id=None, exhausted=True, older=False):
+    history_loading.discard(chat_key)
+    if oldest_id is not None:
+        history_oldest[chat_key] = oldest_id
+    if exhausted:
+        history_exhausted.add(chat_key)
+    buffer = buffers.get(chat_key)
+    if not buffer:
+        return
+    entries = [
+        (timestamp, "telegram,no_highlight,no_log", line)
+        for timestamp, line in lines
+    ]
+    if older:
+        if entries:
+            display_lines.setdefault(chat_key, [])[0:0] = entries
+            redraw_chat(chat_key)
+        return
+    for timestamp, tags, line in entries:
+        display_lines.setdefault(chat_key, []).append(
+            (timestamp, tags, line)
+        )
+        weechat.prnt_date_tags(buffer, timestamp, tags, line)
+
+
+def history_failed(chat_key, message):
+    history_loading.discard(chat_key)
+    notify("history failed: %s" % message)
 
 
 def show_user_info(buffer, lines):
@@ -2437,18 +2519,7 @@ def open_dm_buffer(user_id, title, message_text=""):
     buffer = ensure_buffer(user_id, chats.get(user_id) or title)
     if buffer:
         weechat.buffer_set(buffer, "display", "1")
-    if (
-        user_id not in history_loaded
-        and worker is not None
-        and worker.is_alive()
-    ):
-        history_loaded.add(user_id)
-        try:
-            limit = int(option("history") or 0)
-        except ValueError:
-            limit = 20
-        if limit > 0:
-            schedule(load_history(user_id, limit))
+    request_history(user_id)
     if message_text and worker is not None and worker.is_alive():
         schedule(send_message(user_id, message_text))
 
@@ -2546,10 +2617,16 @@ def close_cb(data, buffer):
     if buffer == root_buffer:
         root_buffer = None
         return weechat.WEECHAT_RC_OK
+    pending_scroll.pop(buffer, None)
+    pending_top.discard(buffer)
     chat_key = buffer_chats.pop(buffer, None)
     if chat_key is not None:
         buffers.pop(chat_key, None)
         history_loaded.discard(chat_key)
+        history_loading.discard(chat_key)
+        history_oldest.pop(chat_key, None)
+        history_exhausted.discard(chat_key)
+        display_lines.pop(chat_key, None)
     return weechat.WEECHAT_RC_OK
 
 
@@ -2559,16 +2636,87 @@ def request_history(chat_key):
     if worker is None or not worker.is_alive():
         return
     history_loaded.add(chat_key)
-    try:
-        limit = int(option("history") or 0)
-    except ValueError:
-        limit = 20
+    limit = history_limit()
     if limit > 0:
+        history_loading.add(chat_key)
         schedule(load_history(chat_key, limit))
+
+
+def request_older(chat_key):
+    if worker is None or not worker.is_alive():
+        return
+    if chat_key not in history_loaded:
+        return
+    if chat_key in history_loading or chat_key in history_exhausted:
+        return
+    oldest_id = history_oldest.get(chat_key)
+    if oldest_id is None:
+        return
+    limit = history_limit()
+    if limit <= 0:
+        return
+    history_loading.add(chat_key)
+    schedule(load_history(chat_key, limit, before_id=oldest_id, older=True))
+
+
+def scroll_is_up(command):
+    parts = command.strip().split()
+    if len(parts) < 2 or parts[0] != "/window":
+        return False
+    if parts[1] in ("page_up", "scroll_up", "scroll_top"):
+        return True
+    if parts[1] != "scroll":
+        return False
+    rest = parts[2:]
+    if len(rest) >= 2 and rest[0] == "-window":
+        rest = rest[2:]
+    return bool(rest) and rest[0].startswith("-")
+
+
+def scroll_command_cb(data, buffer, command):
+    if redrawing:
+        return weechat.WEECHAT_RC_OK
+    if not scroll_is_up(command):
+        pending_scroll.pop(buffer, None)
+        return weechat.WEECHAT_RC_OK
+    chat_key = active_chat_key(buffer)
+    if chat_key is not None:
+        pending_scroll[buffer] = 5
+    return weechat.WEECHAT_RC_OK
+
+
+def scroll_down_command_cb(data, buffer, command):
+    if not redrawing:
+        pending_scroll.pop(buffer, None)
+    return weechat.WEECHAT_RC_OK
+
+
+def apply_pending_top():
+    global redrawing
+    for buffer in list(pending_top):
+        pending_top.discard(buffer)
+        chat_key = active_chat_key(buffer)
+        if chat_key is None:
+            continue
+        window = weechat.window_search_with_buffer(buffer)
+        if not window:
+            continue
+        redrawing += 1
+        try:
+            number = weechat.window_get_integer(window, "number")
+            command = "/window scroll_top"
+            if number:
+                command += " -window %d" % number
+            weechat.command(buffer, command)
+        finally:
+            redrawing -= 1
 
 
 def timer_cb(data, remaining):
     global last_buffer
+    # Deferred scrolls from the previous tick: the buffer has now been drawn
+    # once since it was re-rendered, so scroll_top takes effect.
+    apply_pending_top()
     while True:
         try:
             fn, args = ui_queue.get_nowait()
@@ -2587,6 +2735,21 @@ def timer_cb(data, remaining):
             if isinstance(chat_key, tuple):
                 request_history(chat_key)
             mark_read(chat_key)
+
+    for buffer, checks in list(pending_scroll.items()):
+        pending_scroll.pop(buffer, None)
+        if redrawing or buffer in pending_top:
+            continue
+        chat_key = active_chat_key(buffer)
+        if chat_key is None:
+            continue
+        window = weechat.window_search_with_buffer(buffer)
+        if not window:
+            continue
+        if weechat.window_get_integer(window, "first_line_displayed"):
+            request_older(chat_key)
+        elif checks > 1:
+            pending_scroll[buffer] = checks - 1
     return weechat.WEECHAT_RC_OK
 
 
@@ -2900,6 +3063,7 @@ def init():
         "view: download attachment of message #id and open it; get/download: save only\n"
         "  downloads use plugin option plugins.var.python.telegram.media_dir\n"
         "read receipts: sent messages show [read up to #id] when the other side reads them\n"
+        "history: Page Up at the top of a chat/topic buffer loads older messages\n"
         "status: show connection status; reconnect: disconnect and reconnect",
         "login || code || password || list || open %(telegram_chats) || user || "
         "channel || info || join || dm || leave || leave_delete || reply || "
@@ -2907,6 +3071,19 @@ def init():
         "command_cb",
         "",
     )
+    for pattern in (
+        "/window page_up*",
+        "/window scroll_up*",
+        "/window scroll_top*",
+        "/window scroll *",
+    ):
+        weechat.hook_command_run(pattern, "scroll_command_cb", "")
+    for pattern in (
+        "/window page_down*",
+        "/window scroll_down*",
+        "/window scroll_bottom*",
+    ):
+        weechat.hook_command_run(pattern, "scroll_down_command_cb", "")
     weechat.hook_timer(100, 0, 0, "timer_cb", "")
     weechat.hook_signal("quit", "quit_cb", "")
     if option("api_id").strip() and option("api_hash").strip():

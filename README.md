@@ -89,7 +89,9 @@ Or set the `phone` option above and use `/tg login` without an argument.
 /tg reconnect
 ```
 
-Type in a Telegram buffer to send a message. `/tg file` sends images as photos
+Type in a Telegram buffer to send a message. Press Page Up at the top of a
+chat or topic buffer to load older messages; the `history` plugin option sets
+the page size (default 20). `/tg file` sends images as photos
 and all other files as documents. `/tg user <@username|+phone|id>` looks up a
 user's profile, all usernames, groups in common, and available location/country
 data. Users without a public username can be looked up by phone number or
