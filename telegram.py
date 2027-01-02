@@ -57,11 +57,15 @@ messages (the `history` option sets the page size).
 Forum groups show a parent group buffer plus one buffer per topic; `/tg list`
 and completion use ids like `-1001234567890/42` for topics, and topic 1 is
 General. The parent forum buffer lists topics but is not a message target.
+
+Tab completion works for `/tg` chat targets, usernames, phone numbers, user
+ids, message ids in the current buffer, and `/tg file` paths.
 """
 
 import asyncio
 import os
 import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -106,7 +110,7 @@ from telethon.tl.types import (
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.16"
+SCRIPT_VERSION = "0.17"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
@@ -147,6 +151,10 @@ redrawing = 0              # >0 while a chat buffer is being re-rendered
 forum_chat_ids = set()     # forum group chat ids
 main_forum_topics = {}     # forum chat_id -> {topic_id: title}
 main_topics_loaded = set() # forum chat ids whose topic list is loaded
+completion_usernames = set()  # known usernames for tab completion
+completion_phones = set()     # known phone numbers for tab completion
+completion_user_ids = set()   # known numeric user ids for tab completion
+completion_links = set()      # known invite/public links for tab completion
 last_buffer = None
 root_buffer = None         # "telegram" root buffer, parent of chat buffers
 
@@ -170,6 +178,7 @@ recent_deletes = {}        # (chat_id, message_id) -> time, avoids duplicate not
 message_cache = {}         # chat_id -> {message_id: (out, author, summary) or None}
 user_cache = {}            # user_id -> User entity, learned from messages
 user_cache_by_username = {}  # lowercase username -> user_id, learned from messages
+completion_reported = set()  # (kind, value) already sent to main thread
 MESSAGE_CACHE_LIMIT = 500
 USER_CACHE_LIMIT = 500
 REPLY_QUOTE_LIMIT = 60
@@ -202,6 +211,25 @@ def history_limit():
         return int(option("history") or 0)
     except ValueError:
         return 20
+
+
+def remember_completion_targets(usernames=(), phones=(), user_ids=(), links=()):
+    for name in usernames:
+        name = str(name or "").strip()
+        if name:
+            completion_usernames.add(name)
+    for phone in phones:
+        phone = str(phone or "").strip()
+        if phone:
+            completion_phones.add(phone)
+    for user_id in user_ids:
+        user_id = str(user_id or "").strip()
+        if user_id:
+            completion_user_ids.add(user_id)
+    for link in links:
+        link = str(link or "").strip()
+        if link:
+            completion_links.add(link)
 
 
 def notify(text, buffer=""):
@@ -390,6 +418,70 @@ async def message_author(message):
     return entity_name(sender, include_username=True) if sender is not None else None
 
 
+def report_completion_values(usernames=(), phones=(), user_ids=(), links=()):
+    fresh_usernames = []
+    fresh_phones = []
+    fresh_ids = []
+    fresh_links = []
+    for name in usernames:
+        name = str(name or "").strip()
+        key = ("username", name.lower())
+        if name and key not in completion_reported:
+            completion_reported.add(key)
+            fresh_usernames.append(name)
+    for phone in phones:
+        phone = str(phone or "").strip()
+        if phone and ("phone", phone) not in completion_reported:
+            completion_reported.add(("phone", phone))
+            fresh_phones.append(phone)
+    for user_id in user_ids:
+        text = "" if user_id is None else str(user_id).strip()
+        if text and ("id", text) not in completion_reported:
+            completion_reported.add(("id", text))
+            fresh_ids.append(text)
+    for link in links:
+        link = str(link or "").strip()
+        if link and ("link", link) not in completion_reported:
+            completion_reported.add(("link", link))
+            fresh_links.append(link)
+    if fresh_usernames or fresh_phones or fresh_ids or fresh_links:
+        post(
+            remember_completion_targets,
+            fresh_usernames,
+            fresh_phones,
+            fresh_ids,
+            fresh_links,
+        )
+
+
+def report_completion_entity(entity, user_id=None):
+    if entity is None:
+        return
+    usernames = [
+        name for name, _editable, _active in entity_username_entries(entity)
+    ]
+    phones = []
+    user_ids = []
+    links = []
+    if isinstance(entity, User):
+        phone = getattr(entity, "phone", None)
+        if phone:
+            phone = str(phone).strip()
+            if phone and not phone.startswith("+"):
+                phone = "+" + phone
+            if phone:
+                phones.append(phone)
+        uid = getattr(entity, "id", None)
+        if uid is None:
+            uid = user_id
+        if uid is not None:
+            user_ids.append(str(uid))
+    invite = getattr(entity, "invite_link", None)
+    if invite:
+        links.append(str(invite))
+    report_completion_values(usernames, phones, user_ids, links)
+
+
 def cache_put_user(user_id, user):
     if user_id is None:
         return
@@ -398,6 +490,7 @@ def cache_put_user(user_id, user):
     # when get_entity cannot (e.g. user is not a contact).
     for name in entity_username_entries(user):
         user_cache_by_username.setdefault(name[0].lower(), user_id)
+    report_completion_entity(user, user_id)
     if len(user_cache) > USER_CACHE_LIMIT:
         for old_key in list(user_cache)[: len(user_cache) - USER_CACHE_LIMIT]:
             user_cache.pop(old_key, None)
@@ -627,6 +720,7 @@ async def load_dialogs():
         entity = getattr(dialog, "entity", None)
         if entity is not None:
             entities[dialog.id] = entity
+            report_completion_entity(entity)
         if isinstance(entity, User):
             cache_put_user(entity.id, entity)
         if getattr(entity, "forum", False) or getattr(dialog, "forum", False):
@@ -1581,9 +1675,12 @@ async def resolve_entity(target, buffer, kind="user"):
     async def cached_or_phone():
         entity = user_from_cache_any(target)
         if entity is not None:
+            report_completion_entity(entity)
             return entity, True
         if kind == "user" and is_phone_target(target):
-            return await resolve_phone_entity(target, buffer), True
+            entity = await resolve_phone_entity(target, buffer)
+            report_completion_entity(entity)
+            return entity, True
         return None, False
 
     try:
@@ -1624,6 +1721,7 @@ async def resolve_entity(target, buffer, kind="user"):
             return entity
         post(notify, "%s lookup failed: %s" % (kind, exc), buffer)
         return None
+    report_completion_entity(entity)
     return entity
 
 
@@ -1750,6 +1848,10 @@ async def fetch_channel_full(entity):
 
 async def show_channel_entity(entity, buffer, username=None, invite_link=None):
     full, full_error = await fetch_channel_full(entity)
+    report_completion_entity(entity)
+    report_completion_values(
+        links=channel_invite_links(entity, full, invite_link)
+    )
     post(
         show_user_info,
         buffer,
@@ -1882,6 +1984,7 @@ async def join_invite(invite_hash, invite_link, buffer):
     except Exception as exc:
         post(notify, "join failed: %s" % exc, buffer)
         return
+    report_completion_values(links=(invite_link,))
     chat = joined_chat_from_updates(result)
     chat_id = getattr(chat, "id", None) if chat is not None else None
     title = entity_name(chat) if chat is not None else None
@@ -2862,6 +2965,96 @@ def completion_chats_cb(data, completion_item, buffer, completion):
     return weechat.WEECHAT_RC_OK
 
 
+def completion_add(completion, word):
+    word = str(word or "").strip()
+    if word:
+        weechat.completion_list_add(
+            completion, word, 0, weechat.WEECHAT_LIST_POS_SORT
+        )
+
+
+def completion_chat_ids():
+    ids = set()
+    for key in list(chats) + list(chat_order):
+        ids.add(base_chat_id(key))
+    return ids
+
+
+def completion_add_ids(completion, values):
+    numbers = set()
+    for value in values:
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        numbers.add(number)
+    for number in sorted(numbers):
+        completion_add(completion, number)
+
+
+def completion_add_usernames(completion):
+    for name in sorted(completion_usernames):
+        completion_add(completion, name)
+        completion_add(completion, "@" + name)
+
+
+def completion_add_links(completion):
+    for link in sorted(completion_links):
+        completion_add(completion, link)
+
+
+def completion_messages_cb(data, completion_item, buffer, completion):
+    chat_key = active_chat_key(buffer)
+    if chat_key is None:
+        return weechat.WEECHAT_RC_OK
+    seen = set()
+    for entry in display_lines.get(chat_key) or []:
+        line = entry[2] if len(entry) > 2 else ""
+        for match in re.finditer(r"#(\d+)\b", line):
+            message_id = int(match.group(1))
+            if message_id in seen:
+                continue
+            seen.add(message_id)
+            completion_add(completion, message_id)
+            completion_add(completion, "#%d" % message_id)
+    return weechat.WEECHAT_RC_OK
+
+
+def completion_user_targets_cb(data, completion_item, buffer, completion):
+    completion_add_usernames(completion)
+    for phone in sorted(completion_phones):
+        completion_add(completion, phone)
+    ids = completion_chat_ids()
+    ids.update(completion_user_ids)
+    completion_add_ids(completion, ids)
+    return weechat.WEECHAT_RC_OK
+
+
+def completion_channel_targets_cb(data, completion_item, buffer, completion):
+    completion_add_usernames(completion)
+    completion_add_links(completion)
+    completion_add_ids(completion, completion_chat_ids())
+    return weechat.WEECHAT_RC_OK
+
+
+def completion_join_targets_cb(data, completion_item, buffer, completion):
+    completion_add_usernames(completion)
+    completion_add_links(completion)
+    return weechat.WEECHAT_RC_OK
+
+
+def completion_dm_targets_cb(data, completion_item, buffer, completion):
+    completion_add_usernames(completion)
+    for phone in sorted(completion_phones):
+        completion_add(completion, phone)
+    ids = set(completion_user_ids)
+    ids.update(
+        chat_id for chat_id in completion_chat_ids() if chat_id > 0
+    )
+    completion_add_ids(completion, ids)
+    return weechat.WEECHAT_RC_OK
+
+
 def command_delete(arg, buffer):
     chat_key = active_chat_key(buffer)
     if chat_key is None:
@@ -3039,6 +3232,34 @@ def init():
         "completion_chats_cb",
         "",
     )
+    for name, description, callback in (
+        (
+            "telegram_messages",
+            "Telegram message ids in current buffer",
+            "completion_messages_cb",
+        ),
+        (
+            "telegram_user_targets",
+            "Telegram usernames, phones and user ids",
+            "completion_user_targets_cb",
+        ),
+        (
+            "telegram_channel_targets",
+            "Telegram channel usernames, links and ids",
+            "completion_channel_targets_cb",
+        ),
+        (
+            "telegram_join_targets",
+            "Telegram invite links and usernames",
+            "completion_join_targets_cb",
+        ),
+        (
+            "telegram_dm_targets",
+            "Telegram usernames, phones and user ids",
+            "completion_dm_targets_cb",
+        ),
+    ):
+        weechat.hook_completion(name, description, callback, "")
     weechat.hook_command(
         "tg",
         "Telegram user client (Telethon)",
@@ -3065,9 +3286,18 @@ def init():
         "read receipts: sent messages show [read up to #id] when the other side reads them\n"
         "history: Page Up at the top of a chat/topic buffer loads older messages\n"
         "status: show connection status; reconnect: disconnect and reconnect",
-        "login || code || password || list || open %(telegram_chats) || user || "
-        "channel || info || join || dm || leave || leave_delete || reply || "
-        "delete || file || view || get || download || status || reconnect",
+        "login || code || password || list %(telegram_chats) || "
+        "open %(telegram_chats) || "
+        "user %(telegram_user_targets) photo|media || "
+        "channel %(telegram_channel_targets) || "
+        "info %(telegram_channel_targets) || "
+        "join %(telegram_join_targets) || "
+        "dm %(telegram_dm_targets) %- || "
+        "leave %(telegram_chats) || leave_delete %(telegram_chats) || "
+        "reply %(telegram_messages) %- || delete %(telegram_messages) %- || "
+        "file %(filename) %- || view %(telegram_messages) %- || "
+        "get %(telegram_messages) %- || download %(telegram_messages) %- || "
+        "status || reconnect",
         "command_cb",
         "",
     )

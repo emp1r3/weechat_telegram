@@ -117,6 +117,13 @@ completion look like `<group-id>/<topic-id>` or `Group / Topic`. Open them with
 `/tg open <group-id>/<topic-id>` or `/tg open Group / Topic` or all of them with
 `/tg open Group`.
 
+Tab completion is available for `/tg` arguments: chat titles/ids for `open`,
+`leave`, `leave_delete` and `list`; message ids in the current chat/topic buffer
+for `reply`, `delete`, `view`, `get` and `download`; usernames, phone numbers,
+user ids, chat ids and links for `user`, `dm`, `channel`/`info` and `join`; and
+local file paths for `file`. Message ids complete with or without the leading
+`#`, and usernames with or without the leading `@`.
+
 ## Links
 
 - [WeeChat documentation](https://weechat.org/doc/)
