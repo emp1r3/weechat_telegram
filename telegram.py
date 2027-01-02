@@ -106,8 +106,8 @@ the `telegram` root buffer (like IRC channels below their server buffer).
 Pressing Page Up at the top of a chat or topic buffer loads an older page of
 messages (the `history` option sets the page size).
 Forum groups show a parent group buffer plus one buffer per topic; `/tg list`
-and completion use ids like `-1001234567890/42` for topics, and topic 1 is
-General. The parent forum buffer lists topics but is not a message target.
+shows ids like `-1001234567890/42` for topics, and topic 1 is General. The
+parent forum buffer lists topics but is not a message target.
 
 Tab completion works for `/tg` chat targets, group types, forum topics and
 member targets, usernames, phone numbers, user ids, message ids in the current
@@ -190,7 +190,7 @@ from telethon.tl.types import (
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.24"
+SCRIPT_VERSION = "0.25"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
@@ -5152,13 +5152,26 @@ def command_reply(arg, buffer):
 
 
 def completion_chats_cb(data, completion_item, buffer, completion):
-    for chat_key, title in chats.items():
-        weechat.completion_list_add(
-            completion, title, 0, weechat.WEECHAT_LIST_POS_SORT
-        )
-        weechat.completion_list_add(
-            completion, key_label(chat_key), 0, weechat.WEECHAT_LIST_POS_SORT
-        )
+    get_string = getattr(weechat, "completion_get_string", None)
+    base_word = ""
+    if get_string is not None:
+        base_word = get_string(completion, "base_word") or ""
+    if base_word and (base_word.startswith("-") or base_word.isdigit()):
+        seen_ids = set()
+        for chat_key in chats:
+            label = key_label(chat_key)
+            if label in seen_ids:
+                continue
+            seen_ids.add(label)
+            completion_add(completion, label)
+        return weechat.WEECHAT_RC_OK
+    seen_titles = set()
+    for title in chats.values():
+        title = str(title or "").strip()
+        if not title or title in seen_titles:
+            continue
+        seen_titles.add(title)
+        completion_add(completion, title)
     return weechat.WEECHAT_RC_OK
 
 
@@ -5568,7 +5581,7 @@ def init():
     ensure_root()
     weechat.hook_completion(
         "telegram_chats",
-        "Telegram chat titles and ids",
+        "Telegram chat titles (ids when typing a number)",
         "completion_chats_cb",
         "",
     )

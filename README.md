@@ -86,7 +86,8 @@ of the chat name (for example `/tg open Alice`); exact matches are preferred.
 Forum topics use ids like `<group-id>/<topic-id>`. If several chats match, the
 matching ids are shown so you can open the right one.
 
-Press Tab after `/tg list` or `/tg open` to complete chat titles and ids.
+Press Tab after `/tg list` or `/tg open` to complete chat titles. Type a
+numeric id prefix to complete chat ids instead.
 
 ## Usage
 
@@ -210,14 +211,15 @@ that message. `/tg date <YYYY-MM-DD>` (also `/tg goto <date>`, `today` or
 `yesterday`) moves the buffer to messages from that local calendar day. Page
 Up continues loading older messages from the new position.
 
-Tab completion is available for `/tg` arguments: chat titles/ids for `open`,
-`leave`, `leave_delete`, `delete_group` and `list`; message ids in the current
-chat/topic buffer for `reply`, `delete`, `view`, `get`, `download`, `goto`
-and `jump`; usernames, phone numbers, user ids, chat ids and links for `user`,
-`dm`, `channel`/`info`, `join`, `search`/`find` and the admin commands; chat
-titles/ids for `delete_mine`; group types and member targets for `group`;
-topic ids/titles for `topic`; profile subcommands for `profile` and local
-file paths for `profile photo`/`photo`; and local file paths for `file`.
+Tab completion is available for `/tg` arguments: chat titles for `open`,
+`leave`, `leave_delete`, `delete_group`, `delete_mine` and `list` (numeric ids
+complete when typed); message ids in the current chat/topic buffer for `reply`,
+`delete`, `view`, `get`, `download`, `goto` and `jump`; usernames, phone
+numbers, user ids, chat ids and links for `user`, `dm`, `channel`/`info`,
+`join`, `search`/`find` and the admin commands; group types and member targets
+for `group`; topic ids/titles for `topic`; profile subcommands for `profile`
+and local file paths for `profile photo`/`photo`; and local file paths for
+`file`.
 Message ids complete with or without the leading `#`, and usernames with or
 without the leading `@`.
 
