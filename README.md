@@ -77,10 +77,20 @@ Or set the `phone` option above and use `/tg login` without an argument.
 /tg open <id|title>
 /tg user <@username|+phone|id> [photo|media]
 /tg channel|info [@username|invite-link|id]
+/tg group [basic|super|forum|channel] "<title>" [@member...]
+/tg topic create <title>
+/tg topic rename [topic-id] <title>
+/tg topic delete [topic-id|title]
 /tg join <invite-link|@username>
 /tg dm <@username|+phone|id> [message]
 /tg leave [id|title]
 /tg leave_delete [id|title]
+/tg delete_group [id|title]
+/tg kick <@username|+phone|id>
+/tg ban <@username|+phone|id> [duration]
+/tg mute <@username|+phone|id> [duration]
+/tg unban <@username|+phone|id>
+/tg unmute <@username|+phone|id>
 /tg reply <message-id> <text>
 /tg delete <message-id>
 /tg file <local-file>
@@ -103,26 +113,47 @@ their numeric id can be copied for `/tg user <id>`.
 `/tg channel|info <@username|invite-link|id>` shows channel or group
 information including description, usernames, invite links, member count and
 flags; without a target it shows info for the current channel/group buffer.
-`/tg join <invite-link|@username>` joins a channel or group and refreshes
-`/tg list`. `/tg dm <@username|+phone|id>` opens a private chat buffer with a
-user (loading recent history); add a message to send it immediately.
+`/tg group [basic|super|forum|channel] "<title>" [@member...]` creates a basic
+group, supergroup (default), forum supergroup or broadcast channel. Quote
+titles containing spaces; initial members can be `@username`, phone number or
+user id. `/tg join <invite-link|@username>` joins a channel or group and
+refreshes `/tg list`. `/tg dm <@username|+phone|id>` opens a private chat
+buffer with a user (loading recent history); add a message to send it
+immediately.
 `/tg leave [id|title]` leaves the channel/group of the current buffer (or
 removes the current DM), or the loaded chat/target given as argument.
 `/tg leave_delete [id|title]` also deletes the conversation history of the
 channel/group being left.
 
 Forum groups have a parent group buffer plus separate buffers for each topic
-below it. The parent buffer is not a message target. Topic ids in `/tg list` and
-completion look like `<group-id>/<topic-id>` or `Group / Topic`. Open them with
-`/tg open <group-id>/<topic-id>` or `/tg open Group / Topic` or all of them with
-`/tg open Group`.
+(Telegram's "subchannels") below it. The parent buffer is not a message target.
+Topic ids in `/tg list` and completion look like `<group-id>/<topic-id>` or
+`Group / Topic`. Open them with `/tg open <group-id>/<topic-id>` or
+`/tg open Group / Topic` or all of them with `/tg open Group`. From the forum
+parent or any topic buffer, `/tg topic create <title>` creates a topic,
+`/tg topic rename [topic-id] <title>` renames one (without an id, the current
+topic buffer), and `/tg topic delete [topic-id|title]` deletes one (without an
+argument, the current topic). Creating, renaming and deleting topics requires
+admin rights in the forum.
+
+Admin commands act on the current group/channel buffer; a forum parent buffer
+and each of its topic buffers refer to the same forum group. `/tg kick <user>`
+removes a member (works in basic groups too). `/tg ban <user> [duration]` and
+`/tg mute <user> [duration]` restrict a member in a supergroup or channel;
+durations accept `30s`, `10m`, `2h`, `7d` or plain seconds, and default to
+permanent. `/tg unban <user>` and `/tg unmute <user>` clear restrictions.
+`/tg delete_group [id|title]` deletes the group/channel for everyone (owner
+only); it is different from `/tg leave` and `/tg leave_delete`, which only
+remove your own account/history.
 
 Tab completion is available for `/tg` arguments: chat titles/ids for `open`,
-`leave`, `leave_delete` and `list`; message ids in the current chat/topic buffer
-for `reply`, `delete`, `view`, `get` and `download`; usernames, phone numbers,
-user ids, chat ids and links for `user`, `dm`, `channel`/`info` and `join`; and
-local file paths for `file`. Message ids complete with or without the leading
-`#`, and usernames with or without the leading `@`.
+`leave`, `leave_delete`, `delete_group` and `list`; message ids in the current
+chat/topic buffer for `reply`, `delete`, `view`, `get` and `download`;
+usernames, phone numbers, user ids, chat ids and links for `user`, `dm`,
+`channel`/`info`, `join` and the admin commands; group types and member targets
+for `group`; topic ids/titles for `topic`; and local file paths for `file`.
+Message ids complete with or without the leading `#`, and usernames with or
+without the leading `@`.
 
 ## Links
 

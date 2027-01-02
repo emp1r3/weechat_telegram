@@ -18,10 +18,20 @@ Everyday use:
     /tg open <id|title>
     /tg user <@username> [photo|media]
     /tg channel|info [@username|invite-link|id]
+    /tg group [basic|super|forum|channel] "<title>" [@member...]
+    /tg topic create <title>
+    /tg topic rename [topic-id] <title>
+    /tg topic delete [topic-id|title]
     /tg join <invite-link|@username>
     /tg dm <@username|+phone|id> [message]
     /tg leave [id|title]
     /tg leave_delete [id|title]
+    /tg delete_group [id|title]
+    /tg kick <@username|+phone|id>
+    /tg ban <@username|+phone|id> [duration]
+    /tg mute <@username|+phone|id> [duration]
+    /tg unban <@username|+phone|id>
+    /tg unmute <@username|+phone|id>
     /tg reply <message-id> <text>
     /tg delete <message-id>
     /tg file <local-file>
@@ -32,6 +42,21 @@ Everyday use:
 Type in a Telegram buffer to send a message. Each displayed line starts with
 the Telegram message id (#123) used by /tg reply, /tg delete and /tg view;
 with or without the leading '#'.
+
+`/tg group` creates a basic group, supergroup (default), forum supergroup, or
+broadcast channel; quote titles containing spaces and list initial members as
+@usernames, phone numbers, or ids.
+
+Forum "subchannels" are Telegram topics. Use `/tg topic` from a forum parent
+or topic buffer to create, rename, or delete topics.
+
+Admin commands act on the current group/channel buffer (forum parent and topic
+buffers both refer to their forum). `/tg kick` removes a member; `/tg ban` and
+`/tg mute` accept an optional duration (`30s`, `10m`, `2h`, `7d`; default
+permanent) and only work in supergroups/channels. `/tg unban` and `/tg unmute`
+clear restrictions. `/tg delete_group [id|title]` deletes the group/channel
+for everyone (owner only), unlike `/tg leave`/`leave_delete` which only affect
+your own account/history.
 
 `/tg delete` removes the message for everyone (in groups you need permission).
 
@@ -58,14 +83,17 @@ Forum groups show a parent group buffer plus one buffer per topic; `/tg list`
 and completion use ids like `-1001234567890/42` for topics, and topic 1 is
 General. The parent forum buffer lists topics but is not a message target.
 
-Tab completion works for `/tg` chat targets, usernames, phone numbers, user
-ids, message ids in the current buffer, and `/tg file` paths.
+Tab completion works for `/tg` chat targets, group types, forum topics and
+member targets, usernames, phone numbers, user ids, message ids in the current
+buffer, and `/tg file` paths.
 """
 
 import asyncio
+import datetime
 import os
 import queue
 import re
+import shlex
 import shutil
 import subprocess
 import threading
@@ -74,15 +102,24 @@ import time
 import weechat
 from telethon import TelegramClient, errors, events, utils
 from telethon.tl.functions.channels import (
+    CreateChannelRequest,
+    CreateForumTopicRequest,
+    DeleteChannelRequest,
     DeleteHistoryRequest as DeleteChannelHistoryRequest,
+    DeleteTopicHistoryRequest,
+    EditBannedRequest,
+    EditForumTopicRequest,
     GetForumTopicsRequest,
     GetFullChannelRequest,
+    InviteToChannelRequest,
     JoinChannelRequest,
     LeaveChannelRequest,
 )
 from telethon.tl.functions.contacts import ResolvePhoneRequest
 from telethon.tl.functions.messages import (
     CheckChatInviteRequest,
+    CreateChatRequest,
+    DeleteChatRequest,
     DeleteChatUserRequest,
     DeleteHistoryRequest,
     GetCommonChatsRequest,
@@ -94,6 +131,7 @@ from telethon.tl.functions.users import GetFullUserRequest
 from telethon.tl.types import (
     Channel,
     Chat,
+    ChatBannedRights,
     InputReplyToMessage,
     InputUserSelf,
     MessageActionTopicCreate,
@@ -110,7 +148,7 @@ from telethon.tl.types import (
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.17"
+SCRIPT_VERSION = "0.19"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
@@ -126,11 +164,43 @@ DEFAULTS = {
 COMMAND_USAGE = (
     "login [phone] | code <code> | password <pw> | list [filter] | "
     "open <id|title> | user <@username|+phone|id> [photo|media] | "
-    "channel|info [@username|invite-link|id] | join <invite-link|@username> | "
+    "channel|info [@username|invite-link|id] | "
+    'group [basic|super|forum|channel] "<title>" [@member...] | '
+    "topic create <title> | topic rename [id] <title> | "
+    "topic delete [id|title] | "
+    "join <invite-link|@username> | "
     "dm <@username|+phone|id> [message] | leave [id|title] | "
-    "leave_delete [id|title] | reply <id> <text> | delete <id> | file <path> | "
+    "leave_delete [id|title] | delete_group [id|title] | "
+    "kick|ban|mute|unban|unmute <@username|+phone|id> [duration] | "
+    "reply <id> <text> | delete <id> | file <path> | "
     "view <id> | status | reconnect"
 )
+
+DURATION_UNITS = {
+    "s": 1,
+    "m": 60,
+    "h": 3600,
+    "d": 86400,
+    "w": 604800,
+}
+
+GROUP_TYPE_ALIASES = {
+    "basic": "basic",
+    "small": "basic",
+    "super": "super",
+    "supergroup": "super",
+    "megagroup": "super",
+    "forum": "forum",
+    "channel": "channel",
+    "broadcast": "channel",
+}
+GROUP_TYPE_LABELS = {
+    "basic": "group",
+    "super": "supergroup",
+    "forum": "forum group",
+    "channel": "channel",
+}
+DEFAULT_GROUP_TYPE = "super"
 
 # Worker -> main thread queue. The Telethon thread must never call weechat.*.
 ui_queue = queue.Queue()
@@ -239,6 +309,20 @@ def notify(text, buffer=""):
     if chat_key is not None:
         display_lines.setdefault(chat_key, []).append((int(time.time()), "", line))
     weechat.prnt(target, line)
+
+
+def notify_chat(chat_id, text, buffer=""):
+    target = buffers.get(chat_id)
+    if not target:
+        fallback = buffer
+        if (
+            fallback
+            and fallback != root_buffer
+            and fallback not in buffer_chats
+        ):
+            fallback = root_buffer
+        target = fallback or root_buffer or ""
+    notify(text, target)
 
 
 def post(fn, *args):
@@ -686,6 +770,29 @@ def apply_forum_topics(chat_id, topics):
         insert_at += 1
     main_forum_topics[chat_id] = ordered
     main_topics_loaded.add(chat_id)
+
+    for key in list(buffers):
+        if (
+            isinstance(key, tuple)
+            and key[0] == chat_id
+            and key[1] not in ordered
+        ):
+            buffer = buffers.pop(key, None)
+            if buffer:
+                buffer_chats.pop(buffer, None)
+                pending_scroll.pop(buffer, None)
+                pending_top.discard(buffer)
+                close = getattr(weechat, "buffer_close", None)
+                if close:
+                    try:
+                        close(buffer)
+                    except Exception:
+                        pass
+            history_loaded.discard(key)
+            history_loading.discard(key)
+            history_oldest.pop(key, None)
+            history_exhausted.discard(key)
+            display_lines.pop(key, None)
 
     for key, buffer in list(buffers.items()):
         if isinstance(key, tuple) and key[0] == chat_id and buffer:
@@ -1948,12 +2055,60 @@ async def lookup_channel_by_id(chat_id, buffer):
     await show_channel_entity(entity, buffer)
 
 
-def joined_chat_from_updates(result):
-    chats = getattr(result, "chats", None) or ()
+def update_chats_from_result(result):
+    found = []
+    seen = set()
+
+    def walk(value, depth=0):
+        if value is None or depth > 4:
+            return
+        marker = id(value)
+        if marker in seen:
+            return
+        seen.add(marker)
+        for chat in getattr(value, "chats", None) or ():
+            if id(chat) not in seen:
+                seen.add(id(chat))
+                found.append(chat)
+        nested = getattr(value, "updates", None)
+        if isinstance(nested, (list, tuple)):
+            for item in nested:
+                walk(item, depth + 1)
+        elif nested is not None:
+            walk(nested, depth + 1)
+        update = getattr(value, "update", None)
+        if update is not None:
+            walk(update, depth + 1)
+
+    walk(result)
+    return found
+
+
+def chat_from_updates(result, title=None):
+    chats = [
+        chat for chat in update_chats_from_result(result)
+        if getattr(chat, "title", None)
+    ]
+    if title:
+        for chat in chats:
+            if getattr(chat, "title", None) == title:
+                return chat
     for chat in chats:
-        if getattr(chat, "title", None):
-            return chat
+        return chat
     return None
+
+
+def peer_id_for_chat(chat):
+    if chat is None:
+        return None
+    try:
+        return utils.get_peer_id(chat)
+    except Exception:
+        return getattr(chat, "id", None)
+
+
+def joined_chat_from_updates(result):
+    return chat_from_updates(result)
 
 
 async def join_invite(invite_hash, invite_link, buffer):
@@ -2071,18 +2226,577 @@ async def open_direct_message(target, message_text, buffer):
     post(open_dm_buffer, user.id, title, message_text or "")
 
 
-async def leave_entity(entity, chat_id, title, buffer, delete_history=False):
-    ident = getattr(entity, "id", None) if entity is not None else None
-    if ident is None:
-        ident = chat_id
-    if isinstance(entity, Channel) or (
-        entity is not None
-        and not isinstance(entity, (Chat, User))
-        and (
+async def resolve_group_members(targets, buffer):
+    users = []
+    seen = set()
+    for target in targets:
+        target = normalize_username(target)
+        if not target:
+            return None
+        user = await resolve_user(target, buffer)
+        if user is None:
+            return None
+        user_id = getattr(user, "id", None)
+        if user_id is not None:
+            if user_id == me_id or user_id in seen:
+                continue
+            seen.add(user_id)
+        users.append(user)
+    return users
+
+
+async def create_group(kind, title, member_targets, buffer):
+    users = await resolve_group_members(member_targets, buffer)
+    if users is None:
+        post(notify, "group not created: member lookup failed", buffer)
+        return
+    if kind == "basic" and not users:
+        post(
+            notify,
+            'basic group needs at least one member: '
+            '/tg group basic "Title" @user',
+            buffer,
+        )
+        return
+    before_ids = set(worker_chat_titles)
+    try:
+        if kind == "basic":
+            result = await client(CreateChatRequest(users=users, title=title))
+        elif kind == "channel":
+            result = await client(
+                CreateChannelRequest(
+                    title=title,
+                    about="",
+                    broadcast=True,
+                )
+            )
+        elif kind == "forum":
+            result = await client(
+                CreateChannelRequest(
+                    title=title,
+                    about="",
+                    megagroup=True,
+                    forum=True,
+                )
+            )
+        else:
+            result = await client(
+                CreateChannelRequest(
+                    title=title,
+                    about="",
+                    megagroup=True,
+                )
+            )
+    except errors.FloodWaitError as exc:
+        post(notify, "flood wait: retry in %d seconds" % exc.seconds, buffer)
+        return
+    except (errors.UsersTooFewError, errors.ParticipantsTooFewError):
+        post(
+            notify,
+            'basic group needs at least one member: '
+            '/tg group basic "Title" @user',
+            buffer,
+        )
+        return
+    except errors.ChatTitleEmptyError:
+        post(notify, "group title cannot be empty", buffer)
+        return
+    except errors.TitleInvalidError:
+        post(notify, "invalid group title", buffer)
+        return
+    except (errors.ChannelsTooMuchError, errors.UserChannelsTooMuchError):
+        post(notify, "too many groups/channels joined", buffer)
+        return
+    except (errors.MegagroupRequiredError, errors.ChannelForumMissingError):
+        post(notify, "forum groups must be supergroups", buffer)
+        return
+    except Exception as exc:
+        post(notify, "group creation failed: %s" % exc, buffer)
+        return
+
+    chat = chat_from_updates(result, title)
+    chat_id = peer_id_for_chat(chat)
+    invite_error = None
+    if kind != "basic" and users:
+        if chat is None:
+            invite_error = "could not find new group to add members"
+        else:
+            try:
+                await client(
+                    InviteToChannelRequest(channel=chat, users=users)
+                )
+            except errors.FloodWaitError as exc:
+                invite_error = "flood wait: retry in %d seconds" % exc.seconds
+            except Exception as exc:
+                invite_error = str(exc)
+
+    try:
+        await load_dialogs()
+    except Exception as exc:
+        post(notify, "chat list refresh failed: %s" % exc, buffer)
+    new_ids = [
+        cid for cid in worker_chat_titles if cid not in before_ids
+    ]
+    if chat_id is None or chat_id not in worker_chat_titles:
+        matching = [
+            cid for cid in new_ids
+            if worker_chat_titles.get(cid) == title
+        ]
+        if len(matching) == 1:
+            chat_id = matching[0]
+        elif chat_id is None and len(new_ids) == 1:
+            chat_id = new_ids[0]
+    if chat_id is not None and worker_chat_titles.get(chat_id):
+        title = worker_chat_titles[chat_id]
+    elif chat is not None:
+        title = entity_name(chat) or title
+    if kind == "forum" and chat_id is not None:
+        if chat_id not in worker_forum_chats:
+            worker_forum_chats.add(chat_id)
+            worker_forum_topics.pop(chat_id, None)
+            worker_topics_loaded.discard(chat_id)
+            post(mark_forum, chat_id)
+            ensure_topics_loaded(chat_id)
+    label = GROUP_TYPE_LABELS.get(kind, "group")
+    created = "created %s %s" % (label, title)
+    if chat_id is not None:
+        created += " (%s)" % chat_id
+    post(notify, created, buffer)
+    if invite_error:
+        post(notify, "adding members failed: %s" % invite_error, buffer)
+
+
+def is_channel_chat(entity=None, chat_id=None):
+    if isinstance(entity, Chat):
+        return False
+    if isinstance(entity, Channel):
+        return True
+    if isinstance(entity, User):
+        return False
+    if entity is not None:
+        return bool(
             getattr(entity, "broadcast", False)
             or getattr(entity, "megagroup", False)
             or getattr(entity, "forum", False)
         )
+    return isinstance(chat_id, int) and str(chat_id).startswith("-100")
+
+
+async def chat_entity_for(chat_id, buffer):
+    entity = worker_entities.get(chat_id)
+    if entity is not None:
+        return entity
+    getter = getattr(client, "get_entity", None)
+    if getter is None:
+        return None
+    try:
+        return await getter(chat_id)
+    except errors.FloodWaitError as exc:
+        post(notify, "flood wait: retry in %d seconds" % exc.seconds, buffer)
+        return None
+    except Exception:
+        return None
+
+
+def report_chat_error(exc, action, title, buffer, target=None):
+    if isinstance(exc, errors.FloodWaitError):
+        message = "flood wait: retry in %d seconds" % exc.seconds
+    elif isinstance(exc, errors.ChatAdminRequiredError):
+        message = "admin rights required to %s %s" % (action, title)
+    elif isinstance(exc, errors.UserAdminInvalidError):
+        message = "cannot %s an admin in %s" % (action, title)
+    elif isinstance(exc, errors.UserCreatorError):
+        message = "cannot %s the owner of %s" % (action, title)
+    elif isinstance(exc, errors.UserNotParticipantError):
+        message = "%s is not a member of %s" % (
+            target or "user", title
+        )
+    elif isinstance(exc, errors.TopicDeletedError):
+        message = "topic no longer exists in %s" % title
+    elif isinstance(exc, errors.ChannelForumMissingError):
+        message = "not a forum group: %s" % title
+    elif isinstance(exc, (errors.TitleInvalidError, errors.ChatTitleEmptyError)):
+        message = "invalid title"
+    elif isinstance(
+        exc,
+        (
+            errors.ChatIdInvalidError,
+            errors.ChannelIdInvalidError,
+            errors.ChannelInvalidError,
+            errors.PeerIdInvalidError,
+        ),
+    ):
+        message = "chat not found: %s" % title
+    elif isinstance(
+        exc, (errors.ChannelPrivateError, errors.ChatForbiddenError)
+    ):
+        message = "not a member of %s" % title
+    elif isinstance(exc, errors.RightForbiddenError):
+        message = "not allowed to %s in %s" % (action, title)
+    elif isinstance(exc, errors.UserIdInvalidError):
+        message = "invalid user"
+    else:
+        message = "%s failed: %s" % (action, exc)
+    post(notify, message, buffer)
+
+
+def created_topic_from_result(result, title):
+    def find(value, depth=0):
+        if value is None or depth > 4:
+            return None
+        for update in getattr(value, "updates", None) or ():
+            message = getattr(update, "message", None)
+            if message is None:
+                continue
+            action = getattr(message, "action", None)
+            if isinstance(action, MessageActionTopicCreate) or (
+                getattr(action, "title", None) == title
+            ):
+                topic_id = getattr(message, "id", None)
+                if topic_id is not None:
+                    return topic_id
+        nested = getattr(value, "update", None)
+        if nested is not None:
+            return find(nested, depth + 1)
+        return None
+
+    return find(result)
+
+
+def commit_forum_topics(chat_id, topics):
+    ordered = {}
+    if 1 in topics:
+        ordered[1] = topics[1]
+    for topic_id in sorted(tid for tid in topics if tid != 1):
+        ordered[topic_id] = topics[topic_id]
+    worker_forum_topics[chat_id] = ordered
+    worker_topics_loaded.add(chat_id)
+    post(apply_forum_topics, chat_id, ordered)
+
+
+async def create_forum_topic(chat_id, title, buffer):
+    entity = await chat_entity_for(chat_id, buffer)
+    title_text = worker_chat_titles.get(chat_id) or entity_name(entity)
+    if isinstance(entity, User):
+        post(notify, "not a forum group: %s" % title_text, buffer)
+        return
+    channel = entity if entity is not None else chat_id
+    try:
+        result = await client(
+            CreateForumTopicRequest(channel=channel, title=title)
+        )
+    except Exception as exc:
+        report_chat_error(exc, "create topic in", title_text, buffer)
+        return
+    topic_id = created_topic_from_result(result, title)
+    topics = dict(worker_forum_topics.get(chat_id) or {1: "General"})
+    if topic_id is None:
+        try:
+            topics = await fetch_forum_topics(chat_id)
+        except Exception as exc:
+            report_chat_error(exc, "create topic in", title_text, buffer)
+            return
+        for existing_id, existing_title in topics.items():
+            if existing_title == title:
+                topic_id = existing_id
+                break
+    else:
+        topics[topic_id] = title
+    worker_forum_chats.add(chat_id)
+    post(mark_forum, chat_id)
+    commit_forum_topics(chat_id, topics)
+    suffix = " (#%d)" % topic_id if topic_id is not None else ""
+    post(
+        notify,
+        "created topic %s%s in %s" % (title, suffix, title_text),
+        buffer,
+    )
+
+
+async def rename_forum_topic(chat_id, topic_id, title, buffer):
+    entity = await chat_entity_for(chat_id, buffer)
+    title_text = worker_chat_titles.get(chat_id) or entity_name(entity)
+    if isinstance(entity, User):
+        post(notify, "not a forum group: %s" % title_text, buffer)
+        return
+    channel = entity if entity is not None else chat_id
+    try:
+        await client(
+            EditForumTopicRequest(
+                channel=channel,
+                topic_id=topic_id,
+                title=title,
+            )
+        )
+    except Exception as exc:
+        report_chat_error(exc, "rename topic in", title_text, buffer)
+        return
+    topics = dict(worker_forum_topics.get(chat_id) or {})
+    topics.setdefault(1, "General")
+    topics[topic_id] = title
+    commit_forum_topics(chat_id, topics)
+    post(
+        notify,
+        "renamed topic #%d to %s in %s" % (topic_id, title, title_text),
+        buffer,
+    )
+
+
+async def delete_forum_topic(chat_id, topic_id, buffer):
+    if topic_id == 1:
+        post(notify, "cannot delete the General topic", buffer)
+        return
+    entity = await chat_entity_for(chat_id, buffer)
+    title_text = worker_chat_titles.get(chat_id) or entity_name(entity)
+    if isinstance(entity, User):
+        post(notify, "not a forum group: %s" % title_text, buffer)
+        return
+    channel = entity if entity is not None else chat_id
+    try:
+        await client(
+            DeleteTopicHistoryRequest(channel=channel, top_msg_id=topic_id)
+        )
+    except Exception as exc:
+        report_chat_error(exc, "delete topic in", title_text, buffer)
+        return
+    topics = dict(worker_forum_topics.get(chat_id) or {})
+    old_title = topics.pop(topic_id, None)
+    topics.setdefault(1, "General")
+    commit_forum_topics(chat_id, topics)
+    post(
+        notify_chat,
+        chat_id,
+        "deleted topic %s (#%d) in %s"
+        % (old_title or "Topic", topic_id, title_text),
+        buffer,
+    )
+
+
+def restriction_until(seconds):
+    if seconds is None:
+        return None
+    return datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
+        seconds=seconds
+    )
+
+
+def mute_rights(until):
+    return ChatBannedRights(
+        until_date=until,
+        send_messages=True,
+        send_media=True,
+        send_stickers=True,
+        send_gifs=True,
+        send_games=True,
+        send_inline=True,
+        embed_links=True,
+        send_polls=True,
+    )
+
+
+async def admin_action(chat_id, target, action, seconds, buffer):
+    entity = await chat_entity_for(chat_id, buffer)
+    title = worker_chat_titles.get(chat_id) or entity_name(entity)
+    if isinstance(entity, User):
+        post(notify, "not a group/channel: %s" % title, buffer)
+        return
+    user = await resolve_user(target, buffer)
+    if user is None:
+        return
+    if me_id is not None and getattr(user, "id", None) == me_id:
+        post(
+            notify,
+            "cannot %s yourself -- use /tg leave" % action,
+            buffer,
+        )
+        return
+    label = entity_name(user, include_username=True)
+    channel_chat = is_channel_chat(entity, chat_id)
+    channel = entity if entity is not None else chat_id
+    if action == "kick":
+        try:
+            if channel_chat:
+                await client(
+                    EditBannedRequest(
+                        channel=channel,
+                        participant=user,
+                        banned_rights=ChatBannedRights(
+                            until_date=None, view_messages=True
+                        ),
+                    )
+                )
+                try:
+                    await client(
+                        EditBannedRequest(
+                            channel=channel,
+                            participant=user,
+                            banned_rights=ChatBannedRights(until_date=None),
+                        )
+                    )
+                except Exception as exc:
+                    post(
+                        notify,
+                        "kicked %s from %s, but could not clear ban: %s"
+                        % (label, title, exc),
+                        buffer,
+                    )
+                    return
+            else:
+                basic_id = getattr(entity, "id", None)
+                if basic_id is None:
+                    basic_id = abs(chat_id)
+                await client(
+                    DeleteChatUserRequest(
+                        chat_id=basic_id,
+                        user_id=user,
+                    )
+                )
+        except Exception as exc:
+            report_chat_error(exc, action, title, buffer, label)
+            return
+        post(notify, "kicked %s from %s" % (label, title), buffer)
+        return
+
+    if action in ("ban", "mute", "unban", "unmute"):
+        if not channel_chat:
+            post(
+                notify,
+                "%s only works in supergroups/channels "
+                "(basic groups have no restrictions)" % action,
+                buffer,
+            )
+            return
+        if action == "ban":
+            rights = ChatBannedRights(
+                until_date=restriction_until(seconds),
+                view_messages=True,
+            )
+        elif action == "mute":
+            rights = mute_rights(restriction_until(seconds))
+        else:
+            rights = ChatBannedRights(until_date=None)
+        try:
+            await client(
+                EditBannedRequest(
+                    channel=channel,
+                    participant=user,
+                    banned_rights=rights,
+                )
+            )
+        except Exception as exc:
+            report_chat_error(exc, action, title, buffer, label)
+            return
+        if action == "ban":
+            message = "banned %s in %s" % (label, title)
+            if seconds is not None:
+                message += " for " + format_duration(seconds)
+            post(notify, message, buffer)
+        elif action == "mute":
+            message = "muted %s in %s" % (label, title)
+            if seconds is not None:
+                message += " for " + format_duration(seconds)
+            post(notify, message, buffer)
+        elif action == "unban":
+            post(notify, "unbanned %s in %s" % (label, title), buffer)
+        else:
+            post(notify, "unmuted %s in %s" % (label, title), buffer)
+
+
+def forget_worker_chat(ident):
+    for key in list(message_cache):
+        if base_chat_id(key) == ident:
+            message_cache.pop(key, None)
+    worker_entities.pop(ident, None)
+    worker_chat_titles.pop(ident, None)
+    worker_forum_chats.discard(ident)
+    worker_forum_topics.pop(ident, None)
+    worker_topics_loaded.discard(ident)
+    worker_topics_loading.discard(ident)
+
+
+async def delete_group_entity(entity, chat_id, title, buffer):
+    ident = peer_id_for_chat(entity) if entity is not None else chat_id
+    if ident is None:
+        ident = getattr(entity, "id", None) or chat_id
+    if isinstance(entity, User):
+        post(notify, "not a group/channel: %s" % title, buffer)
+        return
+    channel_chat = is_channel_chat(entity, ident)
+    if channel_chat:
+        channel = entity if entity is not None else ident
+        request = DeleteChannelRequest(channel=channel)
+        noun = (
+            "channel"
+            if getattr(entity, "broadcast", False)
+            else "group"
+        )
+    else:
+        if isinstance(entity, Chat):
+            basic_id = entity.id
+        elif isinstance(ident, int) and ident < 0:
+            basic_id = abs(ident)
+        else:
+            post(notify, "not a group/channel: %s" % title, buffer)
+            return
+        request = DeleteChatRequest(chat_id=basic_id)
+        noun = "group"
+    try:
+        await client(request)
+    except errors.UserNotParticipantError:
+        post(notify, "not a member of %s" % title, buffer)
+        return
+    except errors.ChannelPrivateError:
+        post(notify, "not a member of %s" % title, buffer)
+        return
+    except Exception as exc:
+        report_chat_error(exc, "delete", title, buffer)
+        return
+
+    try:
+        await load_dialogs()
+    except Exception as exc:
+        post(notify, "chat list refresh failed: %s" % exc, buffer)
+    forget_worker_chat(ident)
+    post(remove_left_chat, ident)
+    post(
+        notify_chat,
+        ident,
+        "deleted %s %s" % (noun, title),
+        buffer,
+    )
+
+
+async def delete_group_chat(chat_id, title, buffer):
+    entity = await chat_entity_for(chat_id, buffer)
+    await delete_group_entity(entity, chat_id, title, buffer)
+
+
+async def delete_group_target(target, title, buffer):
+    entity = await resolve_entity(target, buffer, kind="chat")
+    if entity is None:
+        return
+    title = (
+        getattr(entity, "title", None)
+        or entity_name(entity)
+        or title
+        or target
+    )
+    await delete_group_entity(
+        entity,
+        peer_id_for_chat(entity) or getattr(entity, "id", target),
+        title,
+        buffer,
+    )
+
+
+async def leave_entity(entity, chat_id, title, buffer, delete_history=False):
+    ident = peer_id_for_chat(entity) if entity is not None else chat_id
+    if ident is None:
+        ident = getattr(entity, "id", None) or chat_id
+    if isinstance(entity, Channel) or (
+        entity is not None
+        and not isinstance(entity, (Chat, User))
+        and is_channel_chat(entity, ident)
     ):
         request = LeaveChannelRequest(channel=entity)
         kind = "channel"
@@ -2108,8 +2822,13 @@ async def leave_entity(entity, chat_id, title, buffer, delete_history=False):
         )
         kind = "channel"
     else:
+        basic_id = (
+            abs(ident)
+            if isinstance(ident, int) and ident < 0
+            else ident
+        )
         request = DeleteChatUserRequest(
-            chat_id=ident,
+            chat_id=basic_id,
             user_id=InputUserSelf(),
         )
         kind = "chat"
@@ -2162,42 +2881,21 @@ async def leave_entity(entity, chat_id, title, buffer, delete_history=False):
         await load_dialogs()
     except Exception as exc:
         post(notify, "chat list refresh failed: %s" % exc, buffer)
-    for key in list(message_cache):
-        if base_chat_id(key) == ident:
-            message_cache.pop(key, None)
-    worker_entities.pop(ident, None)
-    worker_chat_titles.pop(ident, None)
-    worker_forum_chats.discard(ident)
-    worker_forum_topics.pop(ident, None)
-    worker_topics_loaded.discard(ident)
-    worker_topics_loading.discard(ident)
+    forget_worker_chat(ident)
     post(remove_left_chat, ident)
     if history_error:
         post(
-            notify,
+            notify_chat,
+            ident,
             "left %s, history delete failed: %s" % (title, history_error),
             buffer,
         )
     else:
-        post(notify, "left %s" % title, buffer)
+        post(notify_chat, ident, "left %s" % title, buffer)
 
 
 async def leave_chat(chat_id, title, buffer, delete_history=False):
-    entity = worker_entities.get(chat_id)
-    if entity is None:
-        getter = getattr(client, "get_entity", None)
-        if getter is not None:
-            try:
-                entity = await getter(chat_id)
-            except errors.FloodWaitError as exc:
-                post(
-                    notify,
-                    "flood wait: retry in %d seconds" % exc.seconds,
-                    buffer,
-                )
-                return
-            except Exception:
-                entity = None
+    entity = await chat_entity_for(chat_id, buffer)
     await leave_entity(
         entity, chat_id, title, buffer, delete_history=delete_history
     )
@@ -2215,7 +2913,7 @@ async def leave_target(target, title, buffer, delete_history=False):
     )
     await leave_entity(
         entity,
-        getattr(entity, "id", target),
+        peer_id_for_chat(entity) or getattr(entity, "id", target),
         title,
         buffer,
         delete_history=delete_history,
@@ -2337,7 +3035,20 @@ def ensure_topic_buffers(chat_id):
 
 
 def remove_left_chat(chat_id):
-    keys = [key for key in list(chats) if base_chat_id(key) == chat_id]
+    keys = set()
+    for collection in (
+        chats,
+        chat_order,
+        buffers,
+        display_lines,
+        history_oldest,
+        history_loaded,
+        history_loading,
+        history_exhausted,
+    ):
+        for key in list(collection):
+            if base_chat_id(key) == chat_id:
+                keys.add(key)
     for key in keys:
         chats.pop(key, None)
         if key in chat_order:
@@ -2599,6 +3310,342 @@ def command_channel(arg, buffer=""):
         notify("not connected (use /tg login or /tg reconnect)", buffer)
         return
     schedule(lookup_channel(target, buffer))
+
+
+def group_token_is_quoted(token):
+    return (
+        len(token) >= 2
+        and token[0] == token[-1]
+        and token[0] in ("'", '"')
+    )
+
+
+def unquote_group_token(token):
+    if group_token_is_quoted(token):
+        try:
+            values = shlex.split(token, posix=True)
+            if len(values) == 1:
+                return values[0]
+        except ValueError:
+            pass
+        return token[1:-1]
+    return token
+
+
+def group_member_token(token):
+    value = unquote_group_token(token).strip()
+    return (
+        value.startswith(("@", "+"))
+        or value.lstrip("-+").isdigit()
+    )
+
+
+def parse_group_args(arg):
+    try:
+        parts = shlex.split(arg, posix=False)
+    except ValueError:
+        return None
+    if not parts:
+        return None
+    kind = DEFAULT_GROUP_TYPE
+    first = unquote_group_token(parts[0]).strip()
+    if not group_token_is_quoted(parts[0]):
+        alias = GROUP_TYPE_ALIASES.get(first.lower())
+        if alias:
+            kind = alias
+            parts = parts[1:]
+    if not parts:
+        return None
+    if group_token_is_quoted(parts[0]):
+        title_parts = [parts[0]]
+        member_parts = parts[1:]
+    else:
+        split_at = None
+        for index in range(1, len(parts)):
+            if group_member_token(parts[index]):
+                split_at = index
+                break
+        if split_at is None:
+            title_parts = parts
+            member_parts = []
+        else:
+            title_parts = parts[:split_at]
+            member_parts = parts[split_at:]
+    title = " ".join(
+        unquote_group_token(part).strip()
+        for part in title_parts
+    ).strip()
+    if not title:
+        return None
+    members = [
+        unquote_group_token(part).strip()
+        for part in member_parts
+    ]
+    if any(not member for member in members):
+        return None
+    return kind, title, members
+
+
+def command_group(arg, buffer=""):
+    parsed = parse_group_args(arg)
+    if parsed is None:
+        notify(
+            'usage: /tg group [basic|super|forum|channel] '
+            '"<title>" [@member...]',
+            buffer,
+        )
+        return
+    if worker is None or not worker.is_alive():
+        notify("not connected (use /tg login or /tg reconnect)", buffer)
+        return
+    kind, title, members = parsed
+    schedule(create_group(kind, title, members, buffer))
+
+
+def parse_duration(value):
+    raw = value.strip().lower()
+    if not raw:
+        return None
+    if raw.isdigit():
+        seconds = int(raw)
+    else:
+        match = re.fullmatch(r"(\d+)([smhdw])", raw)
+        if not match:
+            return None
+        seconds = int(match.group(1)) * DURATION_UNITS[match.group(2)]
+    return seconds if seconds > 0 else None
+
+
+def format_duration(seconds):
+    for unit, label in (
+        (604800, "w"),
+        (86400, "d"),
+        (3600, "h"),
+        (60, "m"),
+        (1, "s"),
+    ):
+        if seconds % unit == 0:
+            return "%d%s" % (seconds // unit, label)
+    return "%ds" % seconds
+
+
+def buffer_chat_id(buffer):
+    key = buffer_chats.get(buffer)
+    if key is None:
+        return None
+    return base_chat_id(key)
+
+
+def match_topic_ids(chat_id, query):
+    raw = query.strip()
+    if raw.startswith("#"):
+        raw = raw[1:]
+    if raw.isdigit():
+        return [int(raw)]
+    lowered = query.strip().lower()
+    topics = main_forum_topics.get(chat_id) or {}
+    exact = [
+        topic_id for topic_id, title in topics.items()
+        if title.lower() == lowered
+    ]
+    if exact:
+        return sorted(exact)
+    return sorted(
+        topic_id for topic_id, title in topics.items()
+        if lowered in title.lower()
+    )
+
+
+def topic_usage(buffer):
+    notify(
+        "usage: /tg topic create <title> | "
+        "rename [topic-id] <title> | delete [topic-id|title]",
+        buffer,
+    )
+
+
+def command_topic(arg, buffer=""):
+    chat_id = buffer_chat_id(buffer)
+    if chat_id is None:
+        notify("not in a telegram buffer", buffer)
+        return
+    if chat_id not in forum_chat_ids:
+        notify("current buffer is not a forum group", buffer)
+        return
+    parts = arg.strip().split(None, 1)
+    action = parts[0].lower() if parts else ""
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    if action not in ("create", "rename", "delete"):
+        topic_usage(buffer)
+        return
+    key = buffer_chats.get(buffer)
+    current_topic = key[1] if isinstance(key, tuple) else None
+    if action == "create":
+        if not rest:
+            topic_usage(buffer)
+            return
+        if worker is None or not worker.is_alive():
+            notify("not connected (use /tg login or /tg reconnect)", buffer)
+            return
+        schedule(create_forum_topic(chat_id, rest, buffer))
+        return
+    if action == "rename":
+        if not rest:
+            topic_usage(buffer)
+            return
+        match = re.match(r"^#?(\d+)\s+(.+)$", rest)
+        if match:
+            topic_id = int(match.group(1))
+            title = match.group(2).strip()
+        elif current_topic is not None:
+            topic_id = current_topic
+            title = rest.strip()
+        else:
+            notify(
+                "usage: /tg topic rename <topic-id> <title> "
+                "(or run in a topic buffer)",
+                buffer,
+            )
+            return
+        if not title:
+            topic_usage(buffer)
+            return
+        if worker is None or not worker.is_alive():
+            notify("not connected (use /tg login or /tg reconnect)", buffer)
+            return
+        schedule(rename_forum_topic(chat_id, topic_id, title, buffer))
+        return
+    if rest:
+        matches = match_topic_ids(chat_id, rest)
+        if not matches:
+            notify("no topic matches %r" % rest, buffer)
+            return
+        if len(matches) > 1:
+            notify("ambiguous, use id:", buffer)
+            topics = main_forum_topics.get(chat_id) or {}
+            for topic_id in matches:
+                weechat.prnt(
+                    buffer,
+                    "  #%d  %s" % (topic_id, topics.get(topic_id, "")),
+                )
+            return
+        topic_id = matches[0]
+    else:
+        if current_topic is None:
+            notify("usage: /tg topic delete <topic-id|title>", buffer)
+            return
+        topic_id = current_topic
+    if topic_id == 1:
+        notify("cannot delete the General topic", buffer)
+        return
+    if worker is None or not worker.is_alive():
+        notify("not connected (use /tg login or /tg reconnect)", buffer)
+        return
+    schedule(delete_forum_topic(chat_id, topic_id, buffer))
+
+
+ADMIN_USAGE = {
+    "kick": "/tg kick <@username|+phone|id>",
+    "ban": "/tg ban <@username|+phone|id> [duration]",
+    "mute": "/tg mute <@username|+phone|id> [duration]",
+    "unban": "/tg unban <@username|+phone|id>",
+    "unmute": "/tg unmute <@username|+phone|id>",
+}
+
+
+def command_admin(action, arg, buffer=""):
+    chat_id = buffer_chat_id(buffer)
+    if chat_id is None:
+        notify("not in a telegram group/channel buffer", buffer)
+        return
+    if chat_id > 0:
+        notify("not in a group/channel buffer", buffer)
+        return
+    parts = arg.split()
+    if not parts:
+        notify("usage: " + ADMIN_USAGE[action], buffer)
+        return
+    target = normalize_username(parts[0])
+    if not target:
+        notify("usage: " + ADMIN_USAGE[action], buffer)
+        return
+    seconds = None
+    if action in ("ban", "mute"):
+        if len(parts) > 2:
+            notify("usage: " + ADMIN_USAGE[action], buffer)
+            return
+        if len(parts) == 2:
+            seconds = parse_duration(parts[1])
+            if seconds is None:
+                notify(
+                    "invalid duration: %s (use e.g. 30s, 10m, 2h, 7d)"
+                    % parts[1],
+                    buffer,
+                )
+                return
+    elif len(parts) > 1:
+        notify("usage: " + ADMIN_USAGE[action], buffer)
+        return
+    if worker is None or not worker.is_alive():
+        notify("not connected (use /tg login or /tg reconnect)", buffer)
+        return
+    schedule(admin_action(chat_id, target, action, seconds, buffer))
+
+
+def command_delete_group(arg, buffer=""):
+    query = arg.strip()
+    if not query:
+        key = buffer_chats.get(buffer)
+        if key is None:
+            notify("not in a telegram buffer", buffer)
+            return
+        chat_id = base_chat_id(key)
+        if chat_id > 0:
+            notify("not in a group/channel buffer", buffer)
+            return
+        title = chats.get(chat_id) or chats.get(key) or str(chat_id)
+        if worker is None or not worker.is_alive():
+            notify("not connected (use /tg login or /tg reconnect)", buffer)
+            return
+        schedule(delete_group_chat(chat_id, title, buffer))
+        return
+    if chats:
+        matches = match_chats(query)
+        base_ids = []
+        for key in matches:
+            base_id = base_chat_id(key)
+            if base_id not in base_ids:
+                base_ids.append(base_id)
+        if len(base_ids) > 1:
+            notify("ambiguous, use id:", buffer)
+            command_list(query, buffer)
+            return
+        if base_ids:
+            chat_id = base_ids[0]
+            title = (
+                chats.get(chat_id)
+                or chats.get(matches[0])
+                or str(chat_id)
+            )
+            if chat_id > 0:
+                notify("not a group/channel: %s" % title, buffer)
+                return
+            if worker is None or not worker.is_alive():
+                notify(
+                    "not connected (use /tg login or /tg reconnect)",
+                    buffer,
+                )
+                return
+            schedule(delete_group_chat(chat_id, title, buffer))
+            return
+    if worker is None or not worker.is_alive():
+        notify("not connected (use /tg login or /tg reconnect)", buffer)
+        return
+    target = normalize_username(query)
+    if not target:
+        notify("usage: /tg delete_group [id|title]", buffer)
+        return
+    schedule(delete_group_target(target, query, buffer))
 
 
 def command_join(arg, buffer=""):
@@ -3055,6 +4102,23 @@ def completion_dm_targets_cb(data, completion_item, buffer, completion):
     return weechat.WEECHAT_RC_OK
 
 
+def completion_group_title_cb(data, completion_item, buffer, completion):
+    return weechat.WEECHAT_RC_OK
+
+
+def completion_topics_cb(data, completion_item, buffer, completion):
+    chat_id = buffer_chat_id(buffer)
+    if chat_id is None:
+        return weechat.WEECHAT_RC_OK
+    for topic_id, title in (
+        main_forum_topics.get(chat_id) or {}
+    ).items():
+        completion_add(completion, topic_id)
+        completion_add(completion, "#%d" % topic_id)
+        completion_add(completion, title)
+    return weechat.WEECHAT_RC_OK
+
+
 def command_delete(arg, buffer):
     chat_key = active_chat_key(buffer)
     if chat_key is None:
@@ -3130,6 +4194,10 @@ def command_cb(data, buffer, args):
         command_user(arg, buffer)
     elif sub in ("channel", "info"):
         command_channel(arg, buffer)
+    elif sub == "group":
+        command_group(arg, buffer)
+    elif sub == "topic":
+        command_topic(arg, buffer)
     elif sub == "join":
         command_join(arg, buffer)
     elif sub == "dm":
@@ -3138,6 +4206,10 @@ def command_cb(data, buffer, args):
         command_leave(arg, buffer)
     elif sub == "leave_delete":
         command_leave(arg, buffer, delete_history=True)
+    elif sub in ("delete_group", "group_delete"):
+        command_delete_group(arg, buffer)
+    elif sub in ("kick", "ban", "mute", "unban", "unmute"):
+        command_admin(sub, arg, buffer)
     elif sub == "reply":
         command_reply(arg, buffer)
     elif sub == "delete":
@@ -3258,6 +4330,16 @@ def init():
             "Telegram usernames, phones and user ids",
             "completion_dm_targets_cb",
         ),
+        (
+            "telegram_group_title",
+            "Telegram group title (no completion)",
+            "completion_group_title_cb",
+        ),
+        (
+            "telegram_topics",
+            "Telegram topics in current forum",
+            "completion_topics_cb",
+        ),
     ):
         weechat.hook_completion(name, description, callback, "")
     weechat.hook_command(
@@ -3273,11 +4355,22 @@ def init():
         "channel: show channel/group info (description, invite links, members, flags)\n"
         "  by @username, public link, private invite link, or chat id\n"
         "  without argument, show info for the current channel/group buffer\n"
+        "group: create group/channel: basic, super (default), forum, channel\n"
+        "  quote titles with spaces; add initial members as @username/phone/id\n"
+        "  usage: /tg group [basic|super|forum|channel] \"<title>\" [@member...]\n"
+        "topic: manage topics in a forum group\n"
+        "  create <title>; rename [topic-id] <new title>; delete [topic-id|title]\n"
+        "  rename without id renames the current topic buffer; delete defaults to it\n"
         "join: join a channel/group by private invite link or @username\n"
         "dm: open a private chat by @username, phone number or user id\n"
         "  optional text sends a message after opening\n"
         "leave: leave channel/group or remove DM (current buffer or id/title)\n"
         "leave_delete: leave and delete conversation history (current or id/title)\n"
+        "delete_group: delete group/channel for everyone (owner only; id/title)\n"
+        "kick: remove a member from current group/channel\n"
+        "ban: ban a member; mute: restrict sending; optional duration (30s/10m/2h/7d)\n"
+        "  default is permanent; unban/unmute clear restrictions\n"
+        "  admin commands act on current group/channel/forum buffer\n"
         "reply: reply to message #id in current chat buffer\n"
         "delete: delete message #id for everyone (needs permission in groups)\n"
         "file: send local file (images as photos, other files as documents)\n"
@@ -3291,9 +4384,18 @@ def init():
         "user %(telegram_user_targets) photo|media || "
         "channel %(telegram_channel_targets) || "
         "info %(telegram_channel_targets) || "
+        "group basic|super|forum|channel %(telegram_group_title) "
+        "%(telegram_user_targets)|%* || "
+        "topic create|rename|delete %(telegram_topics) %- || "
         "join %(telegram_join_targets) || "
         "dm %(telegram_dm_targets) %- || "
         "leave %(telegram_chats) || leave_delete %(telegram_chats) || "
+        "delete_group %(telegram_chats) || "
+        "kick %(telegram_user_targets) || "
+        "ban %(telegram_user_targets) %- || "
+        "mute %(telegram_user_targets) %- || "
+        "unban %(telegram_user_targets) || "
+        "unmute %(telegram_user_targets) || "
         "reply %(telegram_messages) %- || delete %(telegram_messages) %- || "
         "file %(filename) %- || view %(telegram_messages) %- || "
         "get %(telegram_messages) %- || download %(telegram_messages) %- || "
