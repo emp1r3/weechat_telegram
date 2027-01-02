@@ -121,6 +121,11 @@ and in `/tg list`.
 /tg members [@username|invite-link|id]
 /tg description <text|off>
 /tg public <username|off>
+/tg group_photo <path|delete>
+/tg invite [reset|new [title]]
+/tg promote <@username|+phone|id> [rank]
+/tg demote <@username|+phone|id>
+/tg owner <@username|+phone|id> [password]
 /tg group [basic|super|forum|channel] "<title>" [@member...]
 /tg topic create <title>
 /tg topic rename [topic-id] <title>
@@ -189,6 +194,19 @@ description; `/tg public <username|off>` sets or clears a public username on
 the current supergroup or channel, creating or removing its public
 `https://t.me/<username>` joining link. Both require admin or owner rights.
 Basic groups support descriptions but not public usernames.
+`/tg group_photo <path|delete>` uploads or removes the profile photo of the
+current group, supergroup, forum or channel. Requires admin/owner rights.
+`/tg invite` shows the current invite links. `/tg invite reset` revokes the
+primary private invite link and creates a new one (old link stops working);
+`/tg invite new [title]` creates an additional private invite link.
+`/tg promote <@username|+phone|id> [rank]` grants admin/moderator rights in the
+current group/channel (aliases `/tg admin` and `/tg mod`); `[rank]` sets an
+optional custom admin title in supergroups/channels. `/tg demote <user>`
+removes admin rights. In basic groups only the admin toggle is available.
+`/tg owner <user> [password]` transfers ownership of a supergroup or channel;
+only the current owner can do this, and 2FA must be enabled on the account
+because the owner's 2FA password is required. The password is part of the
+command input, so be mindful of WeeChat command history.
 `/tg group [basic|super|forum|channel] "<title>" [@member...]` creates a basic
 group, supergroup (default), forum supergroup or broadcast channel. Quote
 titles containing spaces. Initial members are optional; without them the group

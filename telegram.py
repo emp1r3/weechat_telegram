@@ -29,6 +29,11 @@ Everyday use:
     /tg members [@username|invite-link|id]
     /tg description <text|off>
     /tg public <username|off>
+    /tg group_photo <path|delete>
+    /tg invite [reset|new [title]]
+    /tg promote <@username|+phone|id> [rank]
+    /tg demote <@username|+phone|id>
+    /tg owner <@username|+phone|id> [password]
     /tg group [basic|super|forum|channel] "<title>" [@member...]
     /tg topic create <title>
     /tg topic rename [topic-id] <title>
@@ -75,6 +80,16 @@ description (requires admin or owner rights). `/tg public <username|off>` sets
 or clears a public username for the current supergroup or channel, creating or
 removing its public `https://t.me/<username>` joining link (requires admin or
 owner rights; basic groups cannot have public usernames).
+
+`/tg group_photo <path|delete>` uploads or removes the profile photo of the
+current group/channel (admin/owner rights required). `/tg invite` shows invite
+links, `/tg invite reset` revokes the primary private link and creates a new
+one, and `/tg invite new [title]` creates an additional private link.
+
+`/tg promote <user> [rank]` makes a member an admin/moderator (aliases `/tg
+admin` and `/tg mod`), `/tg demote <user>` removes admin rights, and `/tg owner
+<user> [password]` transfers ownership of a supergroup/channel (current owner
+only; 2FA must be enabled and its password is required).
 
 Admin commands act on the current group/channel buffer (forum parent and topic
 buffers both refer to their forum). `/tg kick` removes a member; `/tg ban` and
@@ -151,8 +166,11 @@ from telethon.tl.functions.channels import (
     DeleteChannelRequest,
     DeleteHistoryRequest as DeleteChannelHistoryRequest,
     DeleteTopicHistoryRequest,
+    EditAdminRequest,
     EditBannedRequest,
+    EditCreatorRequest,
     EditForumTopicRequest,
+    EditPhotoRequest,
     GetForumTopicsRequest,
     GetFullChannelRequest,
     InviteToChannelRequest,
@@ -160,7 +178,9 @@ from telethon.tl.functions.channels import (
     LeaveChannelRequest,
     UpdateUsernameRequest as UpdateChannelUsernameRequest,
 )
+from telethon.password import compute_check as compute_password_check
 from telethon.tl.functions.account import (
+    GetPasswordRequest,
     UpdateBirthdayRequest,
     UpdateProfileRequest,
     UpdateUsernameRequest,
@@ -173,6 +193,9 @@ from telethon.tl.functions.messages import (
     DeleteChatUserRequest,
     DeleteHistoryRequest,
     EditChatAboutRequest,
+    EditChatAdminRequest,
+    EditChatPhotoRequest,
+    ExportChatInviteRequest,
     GetCommonChatsRequest,
     GetFullChatRequest,
     ImportChatInviteRequest,
@@ -189,9 +212,12 @@ from telethon.tl.types import (
     ChannelParticipantAdmin,
     ChannelParticipantCreator,
     Chat,
+    ChatAdminRights,
     ChatBannedRights,
     ChatParticipantAdmin,
     ChatParticipantCreator,
+    InputChatPhotoEmpty,
+    InputChatUploadedPhoto,
     InputPhoto,
     InputReplyToMessage,
     InputUserSelf,
@@ -210,7 +236,7 @@ from telethon.tl.types import (
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.30"
+SCRIPT_VERSION = "0.31"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
@@ -234,6 +260,11 @@ COMMAND_USAGE = (
     "channel|info [@username|invite-link|id] | "
     "members [@username|invite-link|id] | "
     "description <text|off> | public <username|off> | "
+    "group_photo <path|delete> | "
+    "invite [reset|new [title]] | "
+    "promote <@username|+phone|id> [rank] | "
+    "demote <@username|+phone|id> | "
+    "owner <@username|+phone|id> [password] | "
     'group [basic|super|forum|channel] "<title>" [@member...] | '
     "topic create <title> | topic rename [id] <title> | "
     "topic delete [id|title] | "
@@ -2783,6 +2814,400 @@ async def update_channel_public(chat_id, username, buffer):
         post(notify, "public link cleared for %s" % title, buffer)
 
 
+def exported_invite_link(result):
+    if result is None:
+        return None
+    link = getattr(result, "link", None)
+    if not link:
+        invite = getattr(result, "invite", None)
+        if invite is not None:
+            link = getattr(invite, "link", None)
+    link = str(link or "").strip()
+    return link or None
+
+
+async def show_current_invite_links(chat_id, buffer):
+    entity = await chat_entity_for(chat_id, buffer)
+    title = chat_title_for(chat_id, entity)
+    if isinstance(entity, User):
+        post(notify, "not a group/channel: %s" % title, buffer)
+        return
+    if entity is None:
+        full, full_error = None, "chat entity unavailable"
+    else:
+        full, full_error = await fetch_channel_full(entity)
+    links = channel_invite_links(entity, full)
+    lines = ["Invite links for %s:" % title]
+    if links:
+        for link in links:
+            lines.append("  " + link)
+    else:
+        lines.append("  none")
+    if full_error and not links:
+        lines.append("  full channel info unavailable: %s" % full_error)
+    post(show_user_info, buffer, lines)
+
+
+async def export_private_invite(chat_id, reset, invite_title, buffer):
+    entity = await chat_entity_for(chat_id, buffer)
+    title = chat_title_for(chat_id, entity)
+    if isinstance(entity, User):
+        post(notify, "not a group/channel: %s" % title, buffer)
+        return
+    channel = entity if entity is not None else chat_id
+    kwargs = {}
+    if reset:
+        kwargs["legacy_revoke_permanent"] = True
+    elif invite_title:
+        kwargs["title"] = invite_title
+    try:
+        result = await client(ExportChatInviteRequest(peer=channel, **kwargs))
+    except errors.ChatAdminRequiredError:
+        post(
+            notify,
+            "admin rights required to %s invite link for %s"
+            % ("change" if reset else "create", title),
+            buffer,
+        )
+        return
+    except (errors.ChannelPrivateError, errors.ChatForbiddenError):
+        post(notify, "not a member of %s" % title, buffer)
+        return
+    except Exception as exc:
+        report_chat_error(
+            exc,
+            "reset invite link for" if reset else "create invite link for",
+            title,
+            buffer,
+        )
+        return
+    link = exported_invite_link(result)
+    if not link:
+        post(
+            notify,
+            "Telegram did not return an invite link for %s" % title,
+            buffer,
+        )
+        return
+    report_completion_values(links=[link])
+    if reset:
+        post(
+            notify,
+            "new private invite link for %s: %s" % (title, link),
+            buffer,
+        )
+    else:
+        post(
+            notify,
+            "created private invite link for %s: %s" % (title, link),
+            buffer,
+        )
+
+
+def moderator_rights(entity):
+    broadcast = (
+        isinstance(entity, Channel)
+        and getattr(entity, "broadcast", False)
+        and not getattr(entity, "megagroup", False)
+    )
+    return ChatAdminRights(
+        change_info=True,
+        post_messages=True if broadcast else None,
+        edit_messages=True if broadcast else None,
+        delete_messages=True,
+        ban_users=None if broadcast else True,
+        invite_users=True,
+        pin_messages=True,
+        add_admins=False,
+        anonymous=False,
+        manage_call=True,
+        manage_topics=True if getattr(entity, "forum", False) else None,
+    )
+
+
+async def promote_chat_member(chat_id, target, rank, buffer):
+    entity = await chat_entity_for(chat_id, buffer)
+    title = chat_title_for(chat_id, entity)
+    if isinstance(entity, User):
+        post(notify, "not a group/channel: %s" % title, buffer)
+        return
+    channel_chat = is_channel_chat(entity, chat_id)
+    if rank and not channel_chat:
+        post(
+            notify,
+            "admin ranks are only supported in supergroups/channels",
+            buffer,
+        )
+        return
+    user = await resolve_user(target, buffer)
+    if user is None:
+        return
+    if me_id is not None and getattr(user, "id", None) == me_id:
+        post(notify, "cannot promote yourself in %s" % title, buffer)
+        return
+    label = entity_name(user, include_username=True)
+    try:
+        if channel_chat:
+            channel = entity if entity is not None else chat_id
+            await client(
+                EditAdminRequest(
+                    channel=channel,
+                    user_id=user,
+                    admin_rights=moderator_rights(entity),
+                    rank=rank or "",
+                )
+            )
+        else:
+            basic_id = getattr(entity, "id", None)
+            if basic_id is None:
+                basic_id = abs(chat_id)
+            await client(
+                EditChatAdminRequest(
+                    chat_id=basic_id,
+                    user_id=user,
+                    is_admin=True,
+                )
+            )
+    except errors.RightsNotModifiedError:
+        post(
+            notify,
+            "admin rights unchanged for %s in %s" % (label, title),
+            buffer,
+        )
+        return
+    except errors.ChatAdminRequiredError:
+        post(
+            notify,
+            "admin rights required to promote members in %s" % title,
+            buffer,
+        )
+        return
+    except errors.AdminRankInvalidError:
+        post(notify, "invalid admin rank: %s" % rank, buffer)
+        return
+    except Exception as exc:
+        report_chat_error(exc, "promote", title, buffer, label)
+        return
+    suffix = " (rank: %s)" % rank if rank else ""
+    post(
+        notify,
+        "promoted %s to admin in %s%s" % (label, title, suffix),
+        buffer,
+    )
+
+
+async def demote_chat_member(chat_id, target, buffer):
+    entity = await chat_entity_for(chat_id, buffer)
+    title = chat_title_for(chat_id, entity)
+    if isinstance(entity, User):
+        post(notify, "not a group/channel: %s" % title, buffer)
+        return
+    user = await resolve_user(target, buffer)
+    if user is None:
+        return
+    if me_id is not None and getattr(user, "id", None) == me_id:
+        post(notify, "cannot demote yourself in %s" % title, buffer)
+        return
+    label = entity_name(user, include_username=True)
+    channel_chat = is_channel_chat(entity, chat_id)
+    try:
+        if channel_chat:
+            channel = entity if entity is not None else chat_id
+            await client(
+                EditAdminRequest(
+                    channel=channel,
+                    user_id=user,
+                    admin_rights=ChatAdminRights(),
+                    rank="",
+                )
+            )
+        else:
+            basic_id = getattr(entity, "id", None)
+            if basic_id is None:
+                basic_id = abs(chat_id)
+            await client(
+                EditChatAdminRequest(
+                    chat_id=basic_id,
+                    user_id=user,
+                    is_admin=False,
+                )
+            )
+    except errors.RightsNotModifiedError:
+        post(
+            notify,
+            "admin rights unchanged for %s in %s" % (label, title),
+            buffer,
+        )
+        return
+    except errors.ChatAdminRequiredError:
+        post(
+            notify,
+            "admin rights required to demote members in %s" % title,
+            buffer,
+        )
+        return
+    except Exception as exc:
+        report_chat_error(exc, "demote", title, buffer, label)
+        return
+    post(
+        notify,
+        "demoted %s from admin in %s" % (label, title),
+        buffer,
+    )
+
+
+async def transfer_chat_owner(chat_id, target, password, buffer):
+    entity = await chat_entity_for(chat_id, buffer)
+    title = chat_title_for(chat_id, entity)
+    if isinstance(entity, User):
+        post(notify, "not a group/channel: %s" % title, buffer)
+        return
+    if not is_channel_chat(entity, chat_id):
+        post(
+            notify,
+            "ownership transfer only works in supergroups/channels: %s"
+            % title,
+            buffer,
+        )
+        return
+    user = await resolve_user(target, buffer)
+    if user is None:
+        return
+    if me_id is not None and getattr(user, "id", None) == me_id:
+        post(notify, "you already own %s" % title, buffer)
+        return
+    label = entity_name(user, include_username=True)
+    channel = entity if entity is not None else chat_id
+    try:
+        password_info = await client(GetPasswordRequest())
+        if not getattr(password_info, "has_password", False):
+            post(
+                notify,
+                "enable 2FA in Telegram to transfer ownership of %s"
+                % title,
+                buffer,
+            )
+            return
+        if not password:
+            post(
+                notify,
+                "2FA password required: /tg owner %s <password>" % target,
+                buffer,
+            )
+            return
+        password_check = compute_password_check(password_info, password)
+        await client(
+            EditCreatorRequest(
+                channel=channel,
+                user_id=user,
+                password=password_check,
+            )
+        )
+    except errors.PasswordHashInvalidError:
+        post(notify, "wrong 2FA password", buffer)
+        return
+    except errors.PasswordMissingError:
+        post(
+            notify,
+            "enable 2FA in Telegram to transfer ownership of %s" % title,
+            buffer,
+        )
+        return
+    except errors.PasswordTooFreshError:
+        post(
+            notify,
+            "2FA password was changed too recently; try again later",
+            buffer,
+        )
+        return
+    except errors.ChatAdminRequiredError:
+        post(
+            notify,
+            "only the current owner can transfer ownership of %s" % title,
+            buffer,
+        )
+        return
+    except errors.UserCreatorError:
+        post(notify, "%s is already the owner of %s" % (label, title), buffer)
+        return
+    except Exception as exc:
+        report_chat_error(
+            exc, "transfer ownership of", title, buffer, label
+        )
+        return
+    post(
+        notify,
+        "transferred ownership of %s to %s" % (title, label),
+        buffer,
+    )
+
+
+async def update_chat_photo(chat_id, path, buffer):
+    entity = await chat_entity_for(chat_id, buffer)
+    title = chat_title_for(chat_id, entity)
+    if isinstance(entity, User):
+        post(notify, "not a group/channel: %s" % title, buffer)
+        return
+    if path is None:
+        photo = InputChatPhotoEmpty()
+    else:
+        try:
+            uploaded = await client.upload_file(path)
+        except errors.FloodWaitError as exc:
+            post(notify, "flood wait: retry in %d seconds" % exc.seconds, buffer)
+            return
+        except Exception as exc:
+            post(notify, "photo upload failed: %s" % exc, buffer)
+            return
+        photo = InputChatUploadedPhoto(file=uploaded)
+    try:
+        if is_channel_chat(entity, chat_id):
+            channel = entity if entity is not None else chat_id
+            await client(EditPhotoRequest(channel=channel, photo=photo))
+        else:
+            basic_id = getattr(entity, "id", None)
+            if basic_id is None:
+                basic_id = abs(chat_id)
+            await client(
+                EditChatPhotoRequest(chat_id=basic_id, photo=photo)
+            )
+    except errors.ChatAdminRequiredError:
+        post(
+            notify,
+            "admin rights required to change group photo of %s" % title,
+            buffer,
+        )
+        return
+    except (errors.ChannelPrivateError, errors.ChatForbiddenError):
+        post(notify, "not a member of %s" % title, buffer)
+        return
+    except errors.FloodWaitError as exc:
+        post(notify, "flood wait: retry in %d seconds" % exc.seconds, buffer)
+        return
+    except Exception as exc:
+        photo_errors = tuple(
+            cls
+            for cls in (
+                getattr(errors, "PhotoInvalidError", None),
+                getattr(errors, "PhotoInvalidDimensionsError", None),
+                getattr(errors, "PhotoExtInvalidError", None),
+                getattr(errors, "PhotoContentTypeInvalidError", None),
+                getattr(errors, "PhotoFileMissingError", None),
+                getattr(errors, "PhotoIdInvalidError", None),
+            )
+            if cls is not None
+        )
+        if photo_errors and isinstance(exc, photo_errors):
+            post(notify, "invalid group photo: %s" % exc, buffer)
+        else:
+            report_chat_error(exc, "change group photo of", title, buffer)
+        return
+    if path is None:
+        post(notify, "group photo removed for %s" % title, buffer)
+    else:
+        post(notify, "group photo updated for %s" % title, buffer)
+
+
 def update_chats_from_result(result):
     found = []
     seen = set()
@@ -4919,6 +5344,120 @@ def command_admin(action, arg, buffer=""):
     schedule(admin_action(chat_id, target, action, seconds, buffer))
 
 
+def command_invite(arg, buffer=""):
+    raw = arg.strip()
+    parts = raw.split(None, 1)
+    action = parts[0].lower() if parts else "show"
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    usage = "usage: /tg invite [reset|new [title]]"
+    if action in ("", "show", "list"):
+        if rest:
+            notify(usage, buffer)
+            return
+        mode = "show"
+    elif action == "reset":
+        if rest:
+            notify(usage, buffer)
+            return
+        mode = "reset"
+    elif action == "new":
+        mode = "new"
+    else:
+        notify(usage, buffer)
+        return
+    chat_id = group_settings_chat_id(buffer)
+    if chat_id is None:
+        return
+    if mode == "show":
+        schedule(show_current_invite_links(chat_id, buffer))
+    elif mode == "reset":
+        schedule(export_private_invite(chat_id, True, "", buffer))
+    else:
+        schedule(export_private_invite(chat_id, False, rest, buffer))
+
+
+def command_promote(arg, buffer="", action="promote"):
+    chat_id = group_settings_chat_id(buffer)
+    if chat_id is None:
+        return
+    usage = "usage: /tg %s <@username|+phone|id>" % action
+    if action == "promote":
+        usage += " [rank]"
+    parts = arg.strip().split(None, 1)
+    if not parts:
+        notify(usage, buffer)
+        return
+    target = normalize_username(parts[0])
+    if not target:
+        notify(usage, buffer)
+        return
+    rank = parts[1].strip() if len(parts) > 1 else ""
+    if rank and len(rank) > 16:
+        notify("rank is too long (maximum 16 characters)", buffer)
+        return
+    schedule(promote_chat_member(chat_id, target, rank, buffer))
+
+
+def command_demote(arg, buffer=""):
+    chat_id = group_settings_chat_id(buffer)
+    if chat_id is None:
+        return
+    parts = arg.strip().split()
+    if len(parts) != 1:
+        notify("usage: /tg demote <@username|+phone|id>", buffer)
+        return
+    target = normalize_username(parts[0])
+    if not target:
+        notify("usage: /tg demote <@username|+phone|id>", buffer)
+        return
+    schedule(demote_chat_member(chat_id, target, buffer))
+
+
+def command_owner(arg, buffer=""):
+    chat_id = group_settings_chat_id(buffer)
+    if chat_id is None:
+        return
+    parts = arg.strip().split(None, 1)
+    if not parts:
+        notify(
+            "usage: /tg owner <@username|+phone|id> [password]",
+            buffer,
+        )
+        return
+    target = normalize_username(parts[0])
+    if not target:
+        notify(
+            "usage: /tg owner <@username|+phone|id> [password]",
+            buffer,
+        )
+        return
+    password = parts[1] if len(parts) > 1 else ""
+    schedule(transfer_chat_owner(chat_id, target, password, buffer))
+
+
+def command_group_photo(arg, buffer=""):
+    raw = arg.strip()
+    if not raw:
+        notify("usage: /tg group_photo <path|delete>", buffer)
+        return
+    chat_id = group_settings_chat_id(buffer)
+    if chat_id is None:
+        return
+    if raw.lower() in PROFILE_CLEAR_VALUES:
+        schedule(update_chat_photo(chat_id, None, buffer))
+        return
+    path = (
+        unquote_group_token(raw)
+        if group_token_is_quoted(raw)
+        else raw
+    )
+    path = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isfile(path):
+        notify("file not found: %s" % path, buffer)
+        return
+    schedule(update_chat_photo(chat_id, path, buffer))
+
+
 def command_delete_group(arg, buffer=""):
     query = arg.strip()
     if not query:
@@ -5876,6 +6415,16 @@ def command_cb(data, buffer, args):
         command_delete_mine(arg, buffer)
     elif sub in ("kick", "ban", "mute", "unban", "unmute"):
         command_admin(sub, arg, buffer)
+    elif sub in ("promote", "admin", "mod"):
+        command_promote(arg, buffer)
+    elif sub == "demote":
+        command_demote(arg, buffer)
+    elif sub in ("owner", "transfer_owner"):
+        command_owner(arg, buffer)
+    elif sub == "invite":
+        command_invite(arg, buffer)
+    elif sub in ("group_photo", "groupphoto", "chat_photo"):
+        command_group_photo(arg, buffer)
     elif sub in ("search", "find"):
         command_search(arg, buffer)
     elif sub == "date":
@@ -6046,6 +6595,15 @@ def init():
         "  requires admin or owner rights; usage: /tg description <text|off>\n"
         "public: set or clear public username/link for current supergroup/channel\n"
         "  requires admin or owner rights; usage: /tg public <username|off>\n"
+        "group_photo: upload or remove current group/channel profile photo\n"
+        "  usage: /tg group_photo <path|delete>; requires admin/owner rights\n"
+        "invite: show invite links, replace primary private link, or add a link\n"
+        "  usage: /tg invite [reset|new [title]]\n"
+        "promote: make a member admin/moderator in current group/channel\n"
+        "  aliases: admin, mod; usage: /tg promote <user> [rank]\n"
+        "demote: remove admin rights from a member; usage: /tg demote <user>\n"
+        "owner: transfer supergroup/channel ownership to a member (owner only)\n"
+        "  2FA must be enabled; usage: /tg owner <user> <password>\n"
         "group: create group/channel: basic, super (default), forum, channel\n"
         "  quote titles with spaces; members are optional (@username/phone/id)\n"
         "  usage: /tg group [basic|super|forum|channel] \"<title>\" [@member...]\n"
@@ -6096,6 +6654,14 @@ def init():
         "info %(telegram_channel_targets) || "
         "members %(telegram_channel_targets) || "
         "description %- || desc %- || public %- || public_link %- || "
+        "group_photo delete || group_photo %(filename) || "
+        "invite reset || invite new %- || "
+        "promote %(telegram_user_targets) %- || "
+        "admin %(telegram_user_targets) %- || "
+        "mod %(telegram_user_targets) %- || "
+        "demote %(telegram_user_targets) || "
+        "owner %(telegram_user_targets) %- || "
+        "transfer_owner %(telegram_user_targets) %- || "
         "group basic|super|forum|channel %(telegram_group_title) "
         "%(telegram_user_targets)|%* || "
         "topic create|rename|delete %(telegram_topics) %- || "
