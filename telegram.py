@@ -190,7 +190,7 @@ from telethon.tl.types import (
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.23"
+SCRIPT_VERSION = "0.24"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
@@ -5672,8 +5672,8 @@ def init():
         "open %(telegram_chats) || "
         "user %(telegram_user_targets) photo|media || "
         "me photo|media || "
-        "profile name|username|bio|birthday|photo %- || "
         "profile photo %(filename) || "
+        "profile name|username|bio|birthday|photo %- || "
         "name %- || username %- || bio %- || "
         "photo %(filename) || birthday %- || "
         "channel %(telegram_channel_targets) || "

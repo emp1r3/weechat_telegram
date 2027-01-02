@@ -198,8 +198,8 @@ chat/topic buffer for `reply`, `delete`, `view`, `get`, `download`, `goto`
 and `jump`; usernames, phone numbers, user ids, chat ids and links for `user`,
 `dm`, `channel`/`info`, `join`, `search`/`find` and the admin commands; chat
 titles/ids for `delete_mine`; group types and member targets for `group`;
-topic ids/titles for `topic`; profile subcommands and local file paths for
-`photo`; and local file paths for `file`.
+topic ids/titles for `topic`; profile subcommands for `profile` and local
+file paths for `profile photo`/`photo`; and local file paths for `file`.
 Message ids complete with or without the leading `#`, and usernames with or
 without the leading `@`.
 
