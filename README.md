@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="logo.png" alt="weechat_telegram logo" width="200">
+</p>
+
 # weechat_telegram
 
 Minimal Telegram user client for [WeeChat](https://weechat.org/) using
