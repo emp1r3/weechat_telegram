@@ -89,6 +89,19 @@ matching ids are shown so you can open the right one.
 Press Tab after `/tg list` or `/tg open` to complete chat titles. Type a
 numeric id prefix to complete chat ids instead.
 
+## Buflist names
+
+Long chat and topic names can make the WeeChat buflist too wide. Truncate them
+in WeeChat with:
+
+```text
+/set buflist.format.name "${cutscr:+20,…,${name}}"
+```
+
+This limits names to 20 screen columns, including `…` when cut; change `20` to
+another width if needed. The full title remains visible in the buffer title bar
+and in `/tg list`.
+
 ## Usage
 
 ```text
