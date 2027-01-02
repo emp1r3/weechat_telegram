@@ -117,7 +117,8 @@ and in `/tg list`.
 /tg user <@username|+phone|id> [photo|media]
 /tg me [photo|media]
 /tg profile [name <first> [last] | username <name|off> | bio <text|off> |
-            photo <path|delete> | birthday <YYYY-MM-DD|off>]
+            photo <path|delete> | birthday <YYYY-MM-DD|off> |
+            channel <@username|id|off>]
 /tg name <first-name> [last-name]
 /tg username <name|off>
 /tg bio <text|off>
@@ -185,6 +186,9 @@ are equivalent to `/tg profile ...`):
 - `/tg profile photo <path|delete>` uploads a new profile photo from a local
   image file or deletes the current one.
 - `/tg profile birthday <YYYY-MM-DD|MM-DD|off>` sets or clears your birthday.
+- `/tg profile channel <@username|id|off>` sets the broadcast channel shown on
+  your Telegram profile, or removes it with `off`. The channel must be a
+  broadcast channel you own/administer.
 - `/tg profile` without arguments shows your profile, as does `/tg me`.
 
 `/tg channel|info <@username|invite-link|id>` shows channel or group
@@ -270,9 +274,9 @@ complete when typed); message ids in the current chat/topic buffer for `reply`,
 `delete`, `view`, `get`, `download`, `goto` and `jump`; usernames, phone
 numbers, user ids, chat ids and links for `user`, `dm`, `channel`/`info`,
 `members`, `join`, `search`/`find` and the admin commands; group types and
-member targets for `group`; topic ids/titles for `topic`; profile subcommands for `profile`
-and local file paths for `profile photo`/`photo`; and local file paths for
-`file`.
+member targets for `group`; topic ids/titles for `topic`; profile subcommands
+for `profile`, channel targets for `profile channel`, and local file paths for
+`profile photo`/`photo`; and local file paths for `file`.
 Message ids complete with or without the leading `#`, and usernames with or
 without the leading `@`.
 
@@ -290,9 +294,11 @@ tagged.
 
 ## Credits and disclaimer
 
-- The WeeChat logo is © Sébastien Helleu (FlashCode), licensed under
-  [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+- The WeeChat logo is © 2003–2026 Sébastien Helleu (FlashCode), licensed
+  under [GPL-3.0-or-later](https://www.gnu.org/licenses/gpl-3.0.html) as
+  part of [WeeChat.org](https://github.com/weechat/weechat.org).
   The project logo modifies it by combining it with a Telegram logo.
-- Telegram and the Telegram logo are trademarks of Telegram FZ-LLC.
+- Telegram and the Telegram logo are trademarks or registered trademarks
+  of Telegram FZ-LLC, used for identification only.
 - This project is unofficial and is not affiliated with, sponsored by, or
   endorsed by Telegram or the WeeChat project.

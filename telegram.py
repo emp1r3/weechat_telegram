@@ -19,7 +19,8 @@ Everyday use:
     /tg user <@username> [photo|media]
     /tg me [photo|media]
     /tg profile [name <first> [last] | username <name|off> | bio <text|off> |
-                 photo <path|delete> | birthday <YYYY-MM-DD|off>]
+                 photo <path|delete> | birthday <YYYY-MM-DD|off> |
+                 channel <@username|id|off>]
     /tg name <first> [last]
     /tg username <name|off>
     /tg bio <text|off>
@@ -182,6 +183,7 @@ from telethon.password import compute_check as compute_password_check
 from telethon.tl.functions.account import (
     GetPasswordRequest,
     UpdateBirthdayRequest,
+    UpdatePersonalChannelRequest,
     UpdateProfileRequest,
     UpdateUsernameRequest,
 )
@@ -216,6 +218,7 @@ from telethon.tl.types import (
     ChatBannedRights,
     ChatParticipantAdmin,
     ChatParticipantCreator,
+    InputChannelEmpty,
     InputChatPhotoEmpty,
     InputChatUploadedPhoto,
     InputPhoto,
@@ -236,7 +239,7 @@ from telethon.tl.types import (
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.31"
+SCRIPT_VERSION = "0.32"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
@@ -254,7 +257,7 @@ COMMAND_USAGE = (
     "open <id|title> | user <@username|+phone|id> [photo|media] | "
     "me [photo|media] | profile [name <first> [last] | "
     "username <name|off> | bio <text|off> | photo <path|delete> | "
-    "birthday <YYYY-MM-DD|off>] | "
+    "birthday <YYYY-MM-DD|off> | channel <@username|id|off>] | "
     "name <first> [last] | username <name|off> | bio <text|off> | "
     "photo <path|delete> | birthday <YYYY-MM-DD|off> | "
     "channel|info [@username|invite-link|id] | "
@@ -2425,6 +2428,12 @@ async def view_own_profile(buffer):
 def profile_error_message(action, exc):
     if isinstance(exc, errors.FloodWaitError):
         return "flood wait: retry in %d seconds" % exc.seconds
+    if isinstance(exc, errors.BroadcastRequiredError):
+        return "personal channel must be a broadcast channel"
+    if isinstance(exc, errors.ChatAdminRequiredError):
+        return "you must be an owner/admin of the channel"
+    if isinstance(exc, (errors.ChannelPrivateError, errors.ChatForbiddenError)):
+        return "channel is not accessible"
     if isinstance(exc, errors.UsernameOccupiedError):
         return "username already taken"
     if isinstance(exc, errors.UsernameNotModifiedError):
@@ -2452,6 +2461,58 @@ def profile_error_message(action, exc):
     if photo_errors and isinstance(exc, photo_errors):
         return "invalid profile photo: %s" % exc
     return "%s failed: %s" % (action, exc)
+
+
+class _UpdatePersonalChannelEmptyRequest(UpdatePersonalChannelRequest):
+    """Remove the personal channel; Telethon cannot resolve InputChannelEmpty."""
+
+    async def resolve(self, client, utils):
+        return None
+
+
+async def update_own_personal_channel(target, buffer):
+    channel = None
+    if target is not None:
+        entity = await resolve_entity(target, buffer, kind="channel")
+        if entity is None:
+            return
+        if isinstance(entity, User):
+            post(notify, "%s is not a channel" % target_label(target), buffer)
+            return
+        if (
+            not getattr(entity, "broadcast", False)
+            or getattr(entity, "megagroup", False)
+        ):
+            post(
+                notify,
+                "not a broadcast channel: %s" % target_label(target),
+                buffer,
+            )
+            return
+        channel = entity
+    try:
+        if channel is None:
+            await client(
+                _UpdatePersonalChannelEmptyRequest(channel=InputChannelEmpty())
+            )
+        else:
+            await client(UpdatePersonalChannelRequest(channel=channel))
+    except Exception as exc:
+        post(
+            notify,
+            profile_error_message("personal channel update", exc),
+            buffer,
+        )
+        return
+    if channel is None:
+        action = "profile personal channel cleared"
+    else:
+        username = entity_username(channel)
+        label = (
+            "@" + username if username else entity_name(channel)
+        )
+        action = "profile personal channel set to %s" % label
+    await publish_own_profile(buffer, action)
 
 
 async def update_own_name(first_name, last_name, buffer):
@@ -4952,7 +5013,8 @@ def parse_group_args(arg):
 PROFILE_CLEAR_VALUES = ("off", "none", "clear", "remove", "delete", "-")
 PROFILE_USAGE = (
     "usage: /tg profile [name <first> [last] | username <name|off> | "
-    "bio <text|off> | photo <path|delete> | birthday <YYYY-MM-DD|off>]"
+    "bio <text|off> | photo <path|delete> | birthday <YYYY-MM-DD|off> | "
+    "channel <@username|id|off>]"
 )
 
 
@@ -5134,6 +5196,34 @@ def command_profile(arg, buffer=""):
         if not worker_ready(buffer):
             return
         schedule(update_own_birthday(birthday, buffer))
+        return
+    if sub in ("channel", "personal_channel"):
+        if not rest:
+            notify("usage: /tg profile channel <@username|id|off>", buffer)
+            return
+        if rest.lower() in PROFILE_CLEAR_VALUES:
+            if not worker_ready(buffer):
+                return
+            schedule(update_own_personal_channel(None, buffer))
+            return
+        if len(rest.split()) != 1:
+            notify("invalid channel: no spaces allowed", buffer)
+            return
+        invite_hash, _invite_link = parse_invite_link(rest)
+        if invite_hash:
+            notify(
+                "personal channel must be a public broadcast channel "
+                "(use @username or id, not an invite link)",
+                buffer,
+            )
+            return
+        target = normalize_username(rest)
+        if not target:
+            notify("usage: /tg profile channel <@username|id|off>", buffer)
+            return
+        if not worker_ready(buffer):
+            return
+        schedule(update_own_personal_channel(target, buffer))
         return
     notify(PROFILE_USAGE, buffer)
 
@@ -6584,7 +6674,8 @@ def init():
         "me: show your own profile; add photo or media to download your profile photos\n"
         "profile: view or change your profile: name <first> [last] (use - to clear\n"
         "  last name), username <name|off>, bio <text|off>, photo <path|delete>,\n"
-        "  birthday <YYYY-MM-DD|off>; shortcuts: name, username, bio, photo, birthday\n"
+        "  birthday <YYYY-MM-DD|off>, channel <@username|id|off> (personal channel\n"
+        "  shown on your profile); shortcuts: name, username, bio, photo, birthday\n"
         "channel: show channel/group info (description, invite links, members, flags)\n"
         "  by @username, public link, private invite link, or chat id\n"
         "  without argument, show info for the current channel/group buffer\n"
@@ -6647,7 +6738,8 @@ def init():
         "user %(telegram_user_targets) photo|media || "
         "me photo|media || "
         "profile photo %(filename) || "
-        "profile name|username|bio|birthday|photo %- || "
+        "profile channel %(telegram_channel_targets) || "
+        "profile name|username|bio|birthday|photo|channel %- || "
         "name %- || username %- || bio %- || "
         "photo %(filename) || birthday %- || "
         "channel %(telegram_channel_targets) || "
