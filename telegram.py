@@ -27,6 +27,8 @@ Everyday use:
     /tg birthday <YYYY-MM-DD|off>
     /tg channel|info [@username|invite-link|id]
     /tg members [@username|invite-link|id]
+    /tg description <text|off>
+    /tg public <username|off>
     /tg group [basic|super|forum|channel] "<title>" [@member...]
     /tg topic create <title>
     /tg topic rename [topic-id] <title>
@@ -67,6 +69,12 @@ or topic buffer to create, rename, or delete topics.
 `/tg members` lists all members of the current group/channel (or a target given
 by @username, link or id), including display name, usernames, numeric id, phone
 number when visible, and role/flags such as owner, admin, bot, verified, deleted.
+
+`/tg description <text|off>` sets or clears the current group/channel
+description (requires admin or owner rights). `/tg public <username|off>` sets
+or clears a public username for the current supergroup or channel, creating or
+removing its public `https://t.me/<username>` joining link (requires admin or
+owner rights; basic groups cannot have public usernames).
 
 Admin commands act on the current group/channel buffer (forum parent and topic
 buffers both refer to their forum). `/tg kick` removes a member; `/tg ban` and
@@ -150,6 +158,7 @@ from telethon.tl.functions.channels import (
     InviteToChannelRequest,
     JoinChannelRequest,
     LeaveChannelRequest,
+    UpdateUsernameRequest as UpdateChannelUsernameRequest,
 )
 from telethon.tl.functions.account import (
     UpdateBirthdayRequest,
@@ -163,6 +172,7 @@ from telethon.tl.functions.messages import (
     DeleteChatRequest,
     DeleteChatUserRequest,
     DeleteHistoryRequest,
+    EditChatAboutRequest,
     GetCommonChatsRequest,
     GetFullChatRequest,
     ImportChatInviteRequest,
@@ -195,11 +205,12 @@ from telethon.tl.types import (
     UserStatusOffline,
     UserStatusOnline,
     UserStatusRecently,
+    Username,
 )
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.29"
+SCRIPT_VERSION = "0.30"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
@@ -222,6 +233,7 @@ COMMAND_USAGE = (
     "photo <path|delete> | birthday <YYYY-MM-DD|off> | "
     "channel|info [@username|invite-link|id] | "
     "members [@username|invite-link|id] | "
+    "description <text|off> | public <username|off> | "
     'group [basic|super|forum|channel] "<title>" [@member...] | '
     "topic create <title> | topic rename [id] <title> | "
     "topic delete [id|title] | "
@@ -2330,6 +2342,15 @@ def forget_completion_usernames(names):
         completion_reported.discard(("username", name.lower()))
 
 
+def forget_completion_links(links):
+    for link in links:
+        link = str(link or "").strip()
+        if not link:
+            continue
+        completion_links.discard(link)
+        completion_reported.discard(("link", link))
+
+
 async def fetch_own_profile():
     me = await client.get_me()
     if me is None:
@@ -2638,6 +2659,128 @@ async def lookup_channel_by_id(chat_id, buffer):
         post(notify, "%s is not a channel" % chat_id, buffer)
         return
     await show_channel_entity(entity, buffer)
+
+
+def chat_title_for(chat_id, entity=None):
+    title = worker_chat_titles.get(chat_id)
+    if not title and entity is not None:
+        title = entity_name(entity)
+    return title or str(chat_id)
+
+
+async def update_channel_description(chat_id, about, buffer):
+    entity = await chat_entity_for(chat_id, buffer)
+    title = chat_title_for(chat_id, entity)
+    if isinstance(entity, User):
+        post(notify, "not a group/channel: %s" % title, buffer)
+        return
+    peer = entity if entity is not None else chat_id
+    try:
+        await client(EditChatAboutRequest(peer=peer, about=about))
+    except errors.ChatAboutNotModifiedError:
+        post(notify, "description unchanged in %s" % title, buffer)
+        return
+    except errors.ChatAdminRequiredError:
+        post(
+            notify,
+            "admin rights required to change description of %s" % title,
+            buffer,
+        )
+        return
+    except (errors.ChatAboutTooLongError, errors.AboutTooLongError):
+        post(notify, "description is too long", buffer)
+        return
+    except (errors.ChannelPrivateError, errors.ChatForbiddenError):
+        post(notify, "not a member of %s" % title, buffer)
+        return
+    except Exception as exc:
+        report_chat_error(exc, "change description of", title, buffer)
+        return
+    if about:
+        post(notify, "description updated in %s" % title, buffer)
+    else:
+        post(notify, "description cleared in %s" % title, buffer)
+
+
+def set_channel_username(entity, username):
+    if entity is None:
+        return
+    try:
+        entity.username = username or None
+        entity.usernames = (
+            [Username(username=username, editable=True, active=True)]
+            if username
+            else []
+        )
+    except Exception:
+        pass
+
+
+async def update_channel_public(chat_id, username, buffer):
+    entity = await chat_entity_for(chat_id, buffer)
+    title = chat_title_for(chat_id, entity)
+    if isinstance(entity, User):
+        post(notify, "not a group/channel: %s" % title, buffer)
+        return
+    if not is_channel_chat(entity, chat_id):
+        post(
+            notify,
+            "public links only work in supergroups/channels: %s" % title,
+            buffer,
+        )
+        return
+    channel = entity if entity is not None else chat_id
+    old_names = [
+        name
+        for name, _editable, _active in entity_username_entries(entity)
+    ] if entity is not None else []
+    try:
+        await client(
+            UpdateChannelUsernameRequest(channel=channel, username=username)
+        )
+    except errors.UsernameNotModifiedError:
+        post(notify, "public link unchanged for %s" % title, buffer)
+        return
+    except errors.ChatAdminRequiredError:
+        post(
+            notify,
+            "admin rights required to set public link for %s" % title,
+            buffer,
+        )
+        return
+    except (errors.ChannelPrivateError, errors.ChatForbiddenError):
+        post(notify, "not a member of %s" % title, buffer)
+        return
+    except (
+        errors.UsernameOccupiedError,
+        errors.UsernameInvalidError,
+        errors.UsernamePurchaseAvailableError,
+        errors.FloodWaitError,
+    ) as exc:
+        post(notify, profile_error_message("public link update", exc), buffer)
+        return
+    except Exception as exc:
+        report_chat_error(exc, "set public link for", title, buffer)
+        return
+    post(
+        forget_completion_usernames,
+        old_names,
+    )
+    post(
+        forget_completion_links,
+        ["https://t.me/%s" % name for name in old_names],
+    )
+    set_channel_username(entity, username)
+    if username:
+        link = "https://t.me/%s" % username
+        report_completion_values(usernames=[username], links=[link])
+        post(
+            notify,
+            "public link for %s set to %s" % (title, link),
+            buffer,
+        )
+    else:
+        post(notify, "public link cleared for %s" % title, buffer)
 
 
 def update_chats_from_result(result):
@@ -4257,6 +4400,56 @@ def command_members(arg, buffer=""):
     schedule(list_members_current(chat_id, buffer))
 
 
+def group_settings_chat_id(buffer):
+    chat_id = buffer_chat_id(buffer)
+    if chat_id is None:
+        notify("not in a telegram group/channel buffer", buffer)
+        return None
+    if chat_id > 0:
+        notify("not in a group/channel buffer", buffer)
+        return None
+    if not worker_ready(buffer):
+        return None
+    return chat_id
+
+
+def command_description(arg, buffer=""):
+    text = arg.strip()
+    if not text:
+        notify("usage: /tg description <text|off>", buffer)
+        return
+    chat_id = group_settings_chat_id(buffer)
+    if chat_id is None:
+        return
+    about = "" if text.lower() in PROFILE_CLEAR_VALUES else text
+    schedule(update_channel_description(chat_id, about, buffer))
+
+
+def command_public(arg, buffer=""):
+    raw = arg.strip()
+    if not raw:
+        notify("usage: /tg public <username|off>", buffer)
+        return
+    chat_id = group_settings_chat_id(buffer)
+    if chat_id is None:
+        return
+    if raw.lower() in PROFILE_CLEAR_VALUES:
+        username = ""
+    else:
+        if len(raw.split()) != 1:
+            notify("invalid username: no spaces allowed", buffer)
+            return
+        username = normalize_username(raw)
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,31}", username):
+            notify(
+                "invalid username: use a letter followed by letters, "
+                "digits or underscores (maximum 32 characters)",
+                buffer,
+            )
+            return
+    schedule(update_channel_public(chat_id, username, buffer))
+
+
 def group_token_is_quoted(token):
     return (
         len(token) >= 2
@@ -5655,6 +5848,10 @@ def command_cb(data, buffer, args):
         command_channel(arg, buffer)
     elif sub == "members":
         command_members(arg, buffer)
+    elif sub in ("description", "desc"):
+        command_description(arg, buffer)
+    elif sub in ("public", "public_link"):
+        command_public(arg, buffer)
     elif sub == "me":
         command_me(arg, buffer)
     elif sub == "profile":
@@ -5845,6 +6042,10 @@ def init():
         "members: list all members of current group/channel or target\n"
         "  shows name, usernames, id, phone, and role/flags (owner/admin/bot/etc)\n"
         "  usage: /tg members [@username|invite-link|id]\n"
+        "description: set or clear current group/channel description\n"
+        "  requires admin or owner rights; usage: /tg description <text|off>\n"
+        "public: set or clear public username/link for current supergroup/channel\n"
+        "  requires admin or owner rights; usage: /tg public <username|off>\n"
         "group: create group/channel: basic, super (default), forum, channel\n"
         "  quote titles with spaces; members are optional (@username/phone/id)\n"
         "  usage: /tg group [basic|super|forum|channel] \"<title>\" [@member...]\n"
@@ -5894,6 +6095,7 @@ def init():
         "channel %(telegram_channel_targets) || "
         "info %(telegram_channel_targets) || "
         "members %(telegram_channel_targets) || "
+        "description %- || desc %- || public %- || public_link %- || "
         "group basic|super|forum|channel %(telegram_group_title) "
         "%(telegram_user_targets)|%* || "
         "topic create|rename|delete %(telegram_topics) %- || "

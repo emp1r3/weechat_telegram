@@ -119,6 +119,8 @@ and in `/tg list`.
 /tg birthday <YYYY-MM-DD|off>
 /tg channel|info [@username|invite-link|id]
 /tg members [@username|invite-link|id]
+/tg description <text|off>
+/tg public <username|off>
 /tg group [basic|super|forum|channel] "<title>" [@member...]
 /tg topic create <title>
 /tg topic rename [topic-id] <title>
@@ -182,6 +184,11 @@ group/channel (or the given target), with display name, usernames, numeric
 id, phone number when visible, and roles/flags such as owner, admin, bot,
 verified, deleted and me. Listing members may require admin rights on some
 channels.
+`/tg description <text|off>` sets or clears the current group/channel
+description; `/tg public <username|off>` sets or clears a public username on
+the current supergroup or channel, creating or removing its public
+`https://t.me/<username>` joining link. Both require admin or owner rights.
+Basic groups support descriptions but not public usernames.
 `/tg group [basic|super|forum|channel] "<title>" [@member...]` creates a basic
 group, supergroup (default), forum supergroup or broadcast channel. Quote
 titles containing spaces. Initial members are optional; without them the group
