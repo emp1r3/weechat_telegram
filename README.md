@@ -94,6 +94,8 @@ Or set the `phone` option above and use `/tg login` without an argument.
 /tg leave [id|title]
 /tg leave_delete [id|title]
 /tg delete_group [id|title]
+/tg delete_mine [id|title]
+/tg delete all
 /tg kick <@username|+phone|id>
 /tg ban <@username|+phone|id> [duration]
 /tg mute <@username|+phone|id> [duration]
@@ -171,13 +173,21 @@ permanent. `/tg unban <user>` and `/tg unmute <user>` clear restrictions.
 only); it is different from `/tg leave` and `/tg leave_delete`, which only
 remove your own account/history.
 
+`/tg delete_mine [id|title]` deletes all messages you sent in the current or
+selected supergroup (including forum groups). Without an argument it acts on
+the current buffer; `/tg delete all` is a shortcut for the current buffer.
+Telegram requires admin/delete rights; basic groups are not supported. In a
+broadcast channel it deletes all channel posts for everyone (Telegram channels
+have a single posting identity).
+
 Tab completion is available for `/tg` arguments: chat titles/ids for `open`,
 `leave`, `leave_delete`, `delete_group` and `list`; message ids in the current
 chat/topic buffer for `reply`, `delete`, `view`, `get` and `download`;
 usernames, phone numbers, user ids, chat ids and links for `user`, `dm`,
-`channel`/`info`, `join` and the admin commands; group types and member targets
-for `group`; topic ids/titles for `topic`; profile subcommands and local file
-paths for `photo`; and local file paths for `file`.
+`channel`/`info`, `join` and the admin commands; chat titles/ids for
+`delete_mine`; group types and member targets for `group`; topic ids/titles
+for `topic`; profile subcommands and local file paths for `photo`; and local
+file paths for `file`.
 Message ids complete with or without the leading `#`, and usernames with or
 without the leading `@`.
 

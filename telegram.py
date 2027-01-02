@@ -35,6 +35,8 @@ Everyday use:
     /tg leave [id|title]
     /tg leave_delete [id|title]
     /tg delete_group [id|title]
+    /tg delete_mine [id|title]
+    /tg delete all
     /tg kick <@username|+phone|id>
     /tg ban <@username|+phone|id> [duration]
     /tg mute <@username|+phone|id> [duration]
@@ -67,6 +69,11 @@ for everyone (owner only), unlike `/tg leave`/`leave_delete` which only affect
 your own account/history.
 
 `/tg delete` removes the message for everyone (in groups you need permission).
+`/tg delete_mine [id|title]` deletes all messages you sent in the current or
+selected supergroup/forum (Telegram requires admin/delete rights, and basic
+groups are not supported). In a broadcast channel it deletes all channel posts
+for everyone (Telegram channels have a single posting identity). `/tg delete
+all` is a shortcut for the current buffer.
 
 `/tg file` sends a local file (images as photos, other files are sent as documents).
 `/tg view` downloads the attachment of message #id to the `media_dir` option
@@ -114,6 +121,7 @@ from telethon.tl.functions.channels import (
     CreateForumTopicRequest,
     DeleteChannelRequest,
     DeleteHistoryRequest as DeleteChannelHistoryRequest,
+    DeleteParticipantHistoryRequest,
     DeleteTopicHistoryRequest,
     EditBannedRequest,
     EditForumTopicRequest,
@@ -167,7 +175,7 @@ from telethon.tl.types import (
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.20"
+SCRIPT_VERSION = "0.21"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
@@ -195,6 +203,7 @@ COMMAND_USAGE = (
     "join <invite-link|@username> | "
     "dm <@username|+phone|id> [message] | leave [id|title] | "
     "leave_delete [id|title] | delete_group [id|title] | "
+    "delete_mine [id|title] | delete all | "
     "kick|ban|mute|unban|unmute <@username|+phone|id> [duration] | "
     "reply <id> <text> | delete <id> | file <path> | "
     "view <id> | status | reconnect"
@@ -699,6 +708,21 @@ def forget_cached(chat_id, message_id):
     cache = message_cache.get(chat_id)
     if cache is not None:
         cache.pop(message_id, None)
+
+
+def forget_own_cached_messages(chat_id):
+    for key, cache in list(message_cache.items()):
+        if base_chat_id(key) != chat_id:
+            continue
+        for message_id, entry in list(cache.items()):
+            if entry is not None and entry[0]:
+                cache.pop(message_id, None)
+
+
+def forget_chat_cached_messages(chat_id):
+    for key in list(message_cache):
+        if base_chat_id(key) == chat_id:
+            message_cache.pop(key, None)
 
 
 def format_reference(reply_id, entry):
@@ -3056,6 +3080,135 @@ async def delete_group_target(target, title, buffer):
     )
 
 
+async def delete_own_channel_messages(entity, chat_id, title, buffer):
+    if entity is None:
+        entity = await chat_entity_for(chat_id, buffer)
+    ident = peer_id_for_chat(entity) if entity is not None else chat_id
+    if ident is None:
+        ident = getattr(entity, "id", None) or chat_id
+    if isinstance(entity, User):
+        post(notify, "not a channel/group: %s" % title, buffer)
+        return
+    if not is_channel_chat(entity, ident):
+        post(
+            notify,
+            "delete_mine only works in supergroups/channels "
+            "(basic groups are not supported): %s" % title,
+            buffer,
+        )
+        return
+    channel = entity if entity is not None else ident
+    broadcast = (
+        isinstance(channel, Channel)
+        and getattr(channel, "broadcast", False)
+        and not getattr(channel, "megagroup", False)
+    )
+    if broadcast:
+        # Broadcast channel posts are authored by the channel itself, so
+        # Telegram has no per-user bulk delete; clearing channel history for
+        # everyone is the only available bulk operation.
+        try:
+            await client(
+                DeleteChannelHistoryRequest(
+                    channel=channel,
+                    max_id=0,
+                    for_everyone=True,
+                )
+            )
+        except errors.ChatAdminRequiredError:
+            post(
+                notify,
+                "admin rights required to delete channel posts in %s" % title,
+                buffer,
+            )
+            return
+        except errors.ChannelPrivateError:
+            post(notify, "not a member of %s" % title, buffer)
+            return
+        except errors.ChannelTooBigError:
+            post(
+                notify,
+                "channel too large for bulk history deletion: %s" % title,
+                buffer,
+            )
+            return
+        except Exception as exc:
+            report_chat_error(
+                exc, "delete channel posts", title, buffer
+            )
+            return
+        forget_chat_cached_messages(ident)
+        post(notify, "deleted all channel posts in %s" % title, buffer)
+        return
+    batches = 0
+    try:
+        while True:
+            result = await client(
+                DeleteParticipantHistoryRequest(
+                    channel=channel,
+                    participant=InputUserSelf(),
+                )
+            )
+            batches += 1
+            offset = int(getattr(result, "offset", 0) or 0)
+            if offset <= 0:
+                break
+            if batches >= 1000:
+                post(
+                    notify,
+                    "server still reports remaining messages in %s "
+                    "after %d batches" % (title, batches),
+                    buffer,
+                )
+                return
+    except errors.ChatAdminRequiredError:
+        post(
+            notify,
+            "admin rights required to delete your messages in %s" % title,
+            buffer,
+        )
+        return
+    except errors.ChannelPrivateError:
+        post(notify, "not a member of %s" % title, buffer)
+        return
+    except errors.ParticipantIdInvalidError:
+        post(
+            notify,
+            "cannot delete your messages in %s "
+            "(not supported for this chat)" % title,
+            buffer,
+        )
+        return
+    except Exception as exc:
+        report_chat_error(exc, "delete your messages", title, buffer)
+        return
+    forget_own_cached_messages(ident)
+    post(notify, "deleted all your messages in %s" % title, buffer)
+
+
+async def delete_mine_chat(chat_id, title, buffer):
+    entity = await chat_entity_for(chat_id, buffer)
+    await delete_own_channel_messages(entity, chat_id, title, buffer)
+
+
+async def delete_mine_target(target, title, buffer):
+    entity = await resolve_entity(target, buffer, kind="chat")
+    if entity is None:
+        return
+    title = (
+        getattr(entity, "title", None)
+        or entity_name(entity)
+        or title
+        or target
+    )
+    await delete_own_channel_messages(
+        entity,
+        peer_id_for_chat(entity) or getattr(entity, "id", target),
+        title,
+        buffer,
+    )
+
+
 async def leave_entity(entity, chat_id, title, buffer, delete_history=False):
     ident = peer_id_for_chat(entity) if entity is not None else chat_id
     if ident is None:
@@ -4116,6 +4269,62 @@ def command_delete_group(arg, buffer=""):
     schedule(delete_group_target(target, query, buffer))
 
 
+def command_delete_mine(arg, buffer=""):
+    query = arg.strip()
+    if not query:
+        key = buffer_chats.get(buffer)
+        if key is None:
+            notify("not in a telegram buffer", buffer)
+            return
+        chat_id = base_chat_id(key)
+        if chat_id > 0:
+            notify("not in a channel/group buffer", buffer)
+            return
+        title = chats.get(chat_id) or chats.get(key) or str(chat_id)
+        if worker is None or not worker.is_alive():
+            notify("not connected (use /tg login or /tg reconnect)", buffer)
+            return
+        schedule(delete_mine_chat(chat_id, title, buffer))
+        return
+    if chats:
+        matches = match_chats(query)
+        base_ids = []
+        for key in matches:
+            base_id = base_chat_id(key)
+            if base_id not in base_ids:
+                base_ids.append(base_id)
+        if len(base_ids) > 1:
+            notify("ambiguous, use id:", buffer)
+            command_list(query, buffer)
+            return
+        if base_ids:
+            chat_id = base_ids[0]
+            title = (
+                chats.get(chat_id)
+                or chats.get(matches[0])
+                or str(chat_id)
+            )
+            if chat_id > 0:
+                notify("not a channel/group: %s" % title, buffer)
+                return
+            if worker is None or not worker.is_alive():
+                notify(
+                    "not connected (use /tg login or /tg reconnect)",
+                    buffer,
+                )
+                return
+            schedule(delete_mine_chat(chat_id, title, buffer))
+            return
+    if worker is None or not worker.is_alive():
+        notify("not connected (use /tg login or /tg reconnect)", buffer)
+        return
+    target = normalize_username(query)
+    if not target:
+        notify("usage: /tg delete_mine [id|title]", buffer)
+        return
+    schedule(delete_mine_target(target, query, buffer))
+
+
 def command_join(arg, buffer=""):
     target = arg.strip()
     if not target:
@@ -4741,12 +4950,17 @@ def command_cb(data, buffer, args):
         command_leave(arg, buffer, delete_history=True)
     elif sub in ("delete_group", "group_delete"):
         command_delete_group(arg, buffer)
+    elif sub == "delete_mine":
+        command_delete_mine(arg, buffer)
     elif sub in ("kick", "ban", "mute", "unban", "unmute"):
         command_admin(sub, arg, buffer)
     elif sub == "reply":
         command_reply(arg, buffer)
     elif sub == "delete":
-        command_delete(arg, buffer)
+        if arg.strip().lower() == "all":
+            command_delete_mine("", buffer)
+        else:
+            command_delete(arg, buffer)
     elif sub == "file":
         command_file(arg, buffer)
     elif sub == "view":
@@ -4904,6 +5118,10 @@ def init():
         "leave: leave channel/group or remove DM (current buffer or id/title)\n"
         "leave_delete: leave and delete conversation history (current or id/title)\n"
         "delete_group: delete group/channel for everyone (owner only; id/title)\n"
+        "delete_mine: delete all messages you sent in a supergroup/forum\n"
+        "  optional id/title, or no arg for current buffer; /tg delete all is a\n"
+        "  shortcut for current buffer; needs admin/delete rights; in a broadcast\n"
+        "  channel deletes all channel posts; basic groups are not supported\n"
         "kick: remove a member from current group/channel\n"
         "ban: ban a member; mute: restrict sending; optional duration (30s/10m/2h/7d)\n"
         "  default is permanent; unban/unmute clear restrictions\n"
@@ -4933,6 +5151,8 @@ def init():
         "dm %(telegram_dm_targets) %- || "
         "leave %(telegram_chats) || leave_delete %(telegram_chats) || "
         "delete_group %(telegram_chats) || "
+        "delete_mine %(telegram_chats) || "
+        "delete all || "
         "kick %(telegram_user_targets) || "
         "ban %(telegram_user_targets) %- || "
         "mute %(telegram_user_targets) %- || "
