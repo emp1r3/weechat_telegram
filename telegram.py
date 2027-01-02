@@ -2553,6 +2553,20 @@ def close_cb(data, buffer):
     return weechat.WEECHAT_RC_OK
 
 
+def request_history(chat_key):
+    if chat_key in history_loaded:
+        return
+    if worker is None or not worker.is_alive():
+        return
+    history_loaded.add(chat_key)
+    try:
+        limit = int(option("history") or 0)
+    except ValueError:
+        limit = 20
+    if limit > 0:
+        schedule(load_history(chat_key, limit))
+
+
 def timer_cb(data, remaining):
     global last_buffer
     while True:
@@ -2570,6 +2584,8 @@ def timer_cb(data, remaining):
         last_buffer = current
         chat_key = active_chat_key(current)
         if chat_key is not None:
+            if isinstance(chat_key, tuple):
+                request_history(chat_key)
             mark_read(chat_key)
     return weechat.WEECHAT_RC_OK
 
@@ -2656,15 +2672,7 @@ def command_open(arg, buffer=""):
         and base_id not in main_topics_loaded
     ):
         schedule(load_forum_topics(base_id))
-    if chat_key in history_loaded or worker is None or not worker.is_alive():
-        return
-    history_loaded.add(chat_key)
-    try:
-        limit = int(option("history") or 0)
-    except ValueError:
-        limit = 20
-    if limit > 0:
-        schedule(load_history(chat_key, limit))
+    request_history(chat_key)
 
 
 def command_reply(arg, buffer):
