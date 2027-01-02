@@ -42,6 +42,9 @@ Everyday use:
     /tg mute <@username|+phone|id> [duration]
     /tg unban <@username|+phone|id>
     /tg unmute <@username|+phone|id>
+    /tg search [from <@username|+phone|id|me>] [text]
+    /tg date <YYYY-MM-DD|today|yesterday>
+    /tg goto <message-id|YYYY-MM-DD|today|yesterday>
     /tg reply <message-id> <text>
     /tg delete <message-id>
     /tg file <local-file>
@@ -85,6 +88,14 @@ itself cannot render images inline.
 Replies show the original message inline, for example:
 `#150 ↳#100 (you: "dinner at 8?") sure`. If the original was deleted or cannot
 be fetched, only `↳#100` is shown.
+
+`/tg search [text]` searches the current chat/topic for messages containing
+text; use `/tg search from <user> [text]` to restrict results to messages sent
+by a user (or omit the text to list all messages from that user). `/tg goto
+<message-id>` moves the current chat/topic buffer to the page around that
+message, while `/tg date <YYYY-MM-DD>` (or `/tg goto <date>`, also `today` and
+`yesterday`) moves the buffer to messages from that local calendar day. Page
+Up continues loading older messages from the new position.
 
 Read receipts: when someone reads your messages, the chat shows
 `[read up to #123]`. Incoming messages in the current buffer are marked read
@@ -179,7 +190,7 @@ from telethon.tl.types import (
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.22"
+SCRIPT_VERSION = "0.23"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
@@ -208,6 +219,9 @@ COMMAND_USAGE = (
     "dm <@username|+phone|id> [message] | leave [id|title] | "
     "leave_delete [id|title] | delete_group [id|title] | "
     "delete_mine [id|title] | delete all | "
+    "search [from <@username|+phone|id|me>] [text] | "
+    "date <YYYY-MM-DD|today|yesterday> | "
+    "goto <message-id|YYYY-MM-DD|today|yesterday> | "
     "kick|ban|mute|unban|unmute <@username|+phone|id> [duration] | "
     "reply <id> <text> | delete <id> | file <path> | "
     "view <id> | status | reconnect"
@@ -292,6 +306,8 @@ reported_mention_users = {}  # user_id -> (name, username) already sent
 MESSAGE_CACHE_LIMIT = 500
 USER_CACHE_LIMIT = 500
 REPLY_QUOTE_LIMIT = 60
+SEARCH_RESULT_LIMIT = 50
+SEARCH_TOPIC_SCAN_LIMIT = 200
 
 
 # ---- main-thread helpers ----
@@ -491,6 +507,13 @@ def media_marker(message):
 
 def unix_time(date):
     return int(date.timestamp()) if date else int(time.time())
+
+
+def local_day_bounds(day):
+    start_naive = datetime.datetime.combine(day, datetime.time.min)
+    start = start_naive.astimezone()
+    end = (start_naive + datetime.timedelta(days=1)).astimezone()
+    return start, end
 
 
 def remember_own(chat_id, message_id):
@@ -1249,6 +1272,205 @@ async def load_history(
         )
     except Exception as exc:
         post(history_failed, chat_key, str(exc))
+
+
+def message_search_text(message):
+    text = getattr(message, "message", None)
+    if not text:
+        text = getattr(message, "text", None)
+    return str(text or "")
+
+
+async def message_sender_id(message):
+    sender_id = getattr(message, "sender_id", None)
+    if sender_id is not None:
+        return sender_id
+    try:
+        sender = await message.get_sender()
+    except Exception:
+        sender = None
+    return getattr(sender, "id", None)
+
+
+async def format_view_lines(chat_key, messages):
+    lines = []
+    for message in messages:
+        line = await format_message(message, chat_key)
+        if line:
+            lines.append((unix_time(getattr(message, "date", None)), line))
+    return lines
+
+
+async def format_search_lines(chat_key, messages):
+    results = []
+    for message in messages:
+        line = await format_message(message, chat_key)
+        if not line:
+            continue
+        stamp = format_datetime(getattr(message, "date", None))
+        results.append(
+            (unix_time(getattr(message, "date", None)), "%s %s" % (stamp, line))
+        )
+    return results
+
+
+async def search_messages(chat_key, query, from_target, buffer):
+    chat_id = base_chat_id(chat_key)
+    from_user = None
+    if from_target:
+        if from_target.strip().lower() == "me":
+            try:
+                from_user = await client.get_me()
+            except Exception as exc:
+                post(notify, "user lookup failed: %s" % exc, buffer)
+                return
+            if from_user is not None:
+                report_completion_entity(from_user)
+        else:
+            from_user = await resolve_user(from_target, buffer)
+        if from_user is None:
+            return
+    from_id = getattr(from_user, "id", None)
+    topic_id = topic_id_of(chat_key)
+    try:
+        if topic_id is not None:
+            messages = []
+            async for message in client.iter_messages(
+                chat_id, limit=SEARCH_TOPIC_SCAN_LIMIT, reply_to=topic_id
+            ):
+                if query and query.lower() not in message_search_text(
+                    message
+                ).lower():
+                    continue
+                if from_id is not None and (
+                    await message_sender_id(message)
+                ) != from_id:
+                    continue
+                messages.append(message)
+                if len(messages) >= SEARCH_RESULT_LIMIT:
+                    break
+        else:
+            kwargs = {"limit": SEARCH_RESULT_LIMIT}
+            if query:
+                kwargs["search"] = query
+            if from_user is not None:
+                kwargs["from_user"] = from_user
+            messages = [
+                message
+                async for message in client.iter_messages(chat_id, **kwargs)
+            ]
+        results = await format_search_lines(chat_key, messages)
+        post(
+            show_search_results,
+            buffer,
+            chat_key,
+            query,
+            from_target,
+            results,
+        )
+    except Exception as exc:
+        post(notify, "search failed: %s" % exc, buffer)
+
+
+async def load_day(chat_key, day, buffer):
+    chat_id = base_chat_id(chat_key)
+    topic_id = topic_id_of(chat_key)
+    limit = history_limit()
+    if limit <= 0:
+        limit = 20
+    start, end = local_day_bounds(day)
+    start_ts = int(start.timestamp())
+    end_ts = int(end.timestamp())
+    kwargs = {"limit": limit, "offset_date": end}
+    if topic_id is not None:
+        kwargs["reply_to"] = topic_id
+    try:
+        messages = [
+            message
+            async for message in client.iter_messages(chat_id, **kwargs)
+        ]
+        day_messages = [
+            message for message in messages
+            if getattr(message, "date", None) is not None
+            and start_ts <= unix_time(message.date) < end_ts
+        ]
+        if not day_messages:
+            post(notify, "no messages on %s" % day.isoformat(), buffer)
+            return
+        ordered = sorted(
+            day_messages, key=lambda message: getattr(message, "id", 0) or 0
+        )
+        lines = await format_view_lines(chat_key, ordered)
+        if not lines:
+            post(notify, "no messages on %s" % day.isoformat(), buffer)
+            return
+        oldest_id = min(
+            (
+                message.id for message in ordered
+                if getattr(message, "id", None) is not None
+            ),
+            default=None,
+        )
+        count = len(ordered)
+        notice = "moved to %s (%d message%s)" % (
+            day.isoformat(),
+            count,
+            "" if count == 1 else "s",
+        )
+        post(
+            replace_history_view,
+            chat_key,
+            lines,
+            oldest_id,
+            notice,
+            False,
+        )
+    except Exception as exc:
+        post(notify, "date lookup failed: %s" % exc, buffer)
+
+
+async def load_message_context(chat_key, message_id, buffer):
+    chat_id = base_chat_id(chat_key)
+    topic_id = topic_id_of(chat_key)
+    limit = history_limit()
+    if limit <= 0:
+        limit = 20
+    kwargs = {"limit": limit, "offset_id": message_id + 1}
+    if topic_id is not None:
+        kwargs["reply_to"] = topic_id
+    try:
+        messages = [
+            message
+            async for message in client.iter_messages(chat_id, **kwargs)
+        ]
+        messages = [
+            message for message in messages
+            if getattr(message, "id", None) is not None
+            and message.id <= message_id
+        ]
+        if not any(message.id == message_id for message in messages):
+            post(notify, "message #%d not found" % message_id, buffer)
+            return
+        ordered = sorted(messages, key=lambda message: message.id)
+        lines = await format_view_lines(chat_key, ordered)
+        if not lines:
+            post(
+                notify,
+                "message #%d has no displayable content" % message_id,
+                buffer,
+            )
+            return
+        oldest_id = ordered[0].id
+        post(
+            replace_history_view,
+            chat_key,
+            lines,
+            oldest_id,
+            "moved to message #%d" % message_id,
+            False,
+        )
+    except Exception as exc:
+        post(notify, "jump failed: %s" % exc, buffer)
 
 
 async def handle_message(event, edit=False):
@@ -3663,6 +3885,53 @@ def history_failed(chat_key, message):
     notify("history failed: %s" % message)
 
 
+def replace_history_view(
+    chat_key, lines, oldest_id=None, notice="", scroll_top=False
+):
+    buffer = buffers.get(chat_key)
+    if not buffer:
+        return
+    entries = [
+        (timestamp, "telegram,no_highlight,no_log", line)
+        for timestamp, line in lines
+    ]
+    display_lines[chat_key] = entries
+    history_loaded.add(chat_key)
+    history_loading.discard(chat_key)
+    if oldest_id is not None:
+        history_oldest[chat_key] = oldest_id
+    else:
+        history_oldest.pop(chat_key, None)
+    history_exhausted.discard(chat_key)
+    pending_scroll.pop(buffer, None)
+    redraw_chat(chat_key, scroll_top=scroll_top)
+    if notice:
+        notify(notice, buffer)
+
+
+def show_search_results(buffer, chat_key, query, from_target, results):
+    title = chats.get(chat_key) or key_label(chat_key)
+    terms = []
+    if query:
+        terms.append('"%s"' % query)
+    if from_target:
+        label = from_target.strip()
+        if label.lower() != "me":
+            label = target_label(label)
+        terms.append("from %s" % label)
+    description = (" for " + " ".join(terms)) if terms else ""
+    if not results:
+        notify("no messages found%s in %s" % (description, title), buffer)
+        return
+    notify(
+        "search results%s in %s (%d, use /tg goto <id>):"
+        % (description, title, len(results)),
+        buffer,
+    )
+    for _timestamp, line in results:
+        notify(line, buffer)
+
+
 def show_user_info(buffer, lines):
     for line in lines:
         notify(line, buffer)
@@ -4773,6 +5042,98 @@ def command_open(arg, buffer=""):
     request_history(chat_key)
 
 
+def parse_search_args(arg):
+    raw = arg.strip()
+    if not raw:
+        return None
+    parts = raw.split(None, 1)
+    keyword = parts[0].lower()
+    if keyword in ("from", "by", "user"):
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if not rest:
+            return None
+        target_parts = rest.split(None, 1)
+        target = target_parts[0].strip()
+        query = target_parts[1].strip() if len(target_parts) > 1 else ""
+        if not target:
+            return None
+        return query, target
+    return raw, ""
+
+
+def parse_day_arg(value):
+    raw = value.strip().lower()
+    if not raw:
+        return None
+    today = datetime.date.today()
+    if raw == "today":
+        return today
+    if raw == "yesterday":
+        return today - datetime.timedelta(days=1)
+    match = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", raw)
+    if not match:
+        return None
+    year, month, day = (int(part) for part in match.groups())
+    try:
+        return datetime.date(year, month, day)
+    except ValueError:
+        return None
+
+
+def command_search(arg, buffer=""):
+    chat_key = active_chat_key(buffer)
+    if chat_key is None:
+        notify("not in a telegram buffer", buffer)
+        return
+    parsed = parse_search_args(arg)
+    if parsed is None or (not parsed[0] and not parsed[1]):
+        notify(
+            "usage: /tg search [from <@username|+phone|id|me>] [text]",
+            buffer,
+        )
+        return
+    if not worker_ready(buffer):
+        return
+    query, from_target = parsed
+    schedule(search_messages(chat_key, query, from_target, buffer))
+
+
+def command_date(arg, buffer=""):
+    chat_key = active_chat_key(buffer)
+    if chat_key is None:
+        notify("not in a telegram buffer", buffer)
+        return
+    day = parse_day_arg(arg)
+    if day is None:
+        notify("usage: /tg date <YYYY-MM-DD|today|yesterday>", buffer)
+        return
+    if not worker_ready(buffer):
+        return
+    schedule(load_day(chat_key, day, buffer))
+
+
+def command_jump(arg, buffer=""):
+    chat_key = active_chat_key(buffer)
+    if chat_key is None:
+        notify("not in a telegram buffer", buffer)
+        return
+    raw = arg.strip()
+    message_id = parse_message_id(raw)
+    day = parse_day_arg(raw) if message_id is None else None
+    if message_id is None and day is None:
+        notify(
+            "usage: /tg goto <message-id|YYYY-MM-DD|today|yesterday>",
+            buffer,
+        )
+        return
+    if not worker_ready(buffer):
+        return
+    if message_id is not None:
+        schedule(load_message_context(chat_key, message_id, buffer))
+    else:
+        schedule(load_day(chat_key, day, buffer))
+
+
 def command_reply(arg, buffer):
     chat_key = active_chat_key(buffer)
     if chat_key is None:
@@ -5108,6 +5469,12 @@ def command_cb(data, buffer, args):
         command_delete_mine(arg, buffer)
     elif sub in ("kick", "ban", "mute", "unban", "unmute"):
         command_admin(sub, arg, buffer)
+    elif sub in ("search", "find"):
+        command_search(arg, buffer)
+    elif sub == "date":
+        command_date(arg, buffer)
+    elif sub in ("goto", "jump"):
+        command_jump(arg, buffer)
     elif sub == "reply":
         command_reply(arg, buffer)
     elif sub == "delete":
@@ -5285,6 +5652,14 @@ def init():
         "ban: ban a member; mute: restrict sending; optional duration (30s/10m/2h/7d)\n"
         "  default is permanent; unban/unmute clear restrictions\n"
         "  admin commands act on current group/channel/forum buffer\n"
+        "search: search messages in current chat/topic by text\n"
+        "  usage: /tg search [from <@username|+phone|id|me>] [text]\n"
+        "  omit text to list all messages from a user; find is an alias\n"
+        "date: move current chat/topic buffer to messages on a local day\n"
+        "  usage: /tg date <YYYY-MM-DD|today|yesterday>\n"
+        "goto: move current buffer to a message or day (aliases: jump)\n"
+        "  usage: /tg goto <message-id|YYYY-MM-DD|today|yesterday>\n"
+        "  Page Up continues loading older messages from the new position\n"
         "reply: reply to message #id in current chat buffer\n"
         "delete: delete message #id for everyone (needs permission in groups)\n"
         "file: send local file (images as photos, other files as documents)\n"
@@ -5317,6 +5692,10 @@ def init():
         "mute %(telegram_user_targets) %- || "
         "unban %(telegram_user_targets) || "
         "unmute %(telegram_user_targets) || "
+        "search from %(telegram_user_targets) %- || search %- || "
+        "find from %(telegram_user_targets) %- || find %- || "
+        "date %- || goto %(telegram_messages) || "
+        "goto %- || jump %(telegram_messages) || jump %- || "
         "reply %(telegram_messages) %- || delete %(telegram_messages) %- || "
         "file %(filename) %- || view %(telegram_messages) %- || "
         "get %(telegram_messages) %- || download %(telegram_messages) %- || "

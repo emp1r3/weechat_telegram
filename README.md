@@ -101,6 +101,9 @@ Or set the `phone` option above and use `/tg login` without an argument.
 /tg mute <@username|+phone|id> [duration]
 /tg unban <@username|+phone|id>
 /tg unmute <@username|+phone|id>
+/tg search [from <@username|+phone|id|me>] [text]
+/tg date <YYYY-MM-DD|today|yesterday>
+/tg goto <message-id|YYYY-MM-DD|today|yesterday>
 /tg reply <message-id> <text>
 /tg delete <message-id>
 /tg file <local-file>
@@ -180,14 +183,23 @@ Telegram requires admin/delete rights; basic groups are not supported. In a
 broadcast channel it deletes all channel posts for everyone (Telegram channels
 have a single posting identity).
 
+`/tg search <text>` searches the current chat or forum topic for messages
+containing the text; `/tg search from <@username|+phone|id|me> [text]` filters
+by sender and can omit the text to list all messages from that user. Results
+show timestamps, message ids, senders and snippets; `/tg find` is an alias.
+`/tg goto <message-id>` moves the current chat/topic buffer to the page around
+that message. `/tg date <YYYY-MM-DD>` (also `/tg goto <date>`, `today` or
+`yesterday`) moves the buffer to messages from that local calendar day. Page
+Up continues loading older messages from the new position.
+
 Tab completion is available for `/tg` arguments: chat titles/ids for `open`,
 `leave`, `leave_delete`, `delete_group` and `list`; message ids in the current
-chat/topic buffer for `reply`, `delete`, `view`, `get` and `download`;
-usernames, phone numbers, user ids, chat ids and links for `user`, `dm`,
-`channel`/`info`, `join` and the admin commands; chat titles/ids for
-`delete_mine`; group types and member targets for `group`; topic ids/titles
-for `topic`; profile subcommands and local file paths for `photo`; and local
-file paths for `file`.
+chat/topic buffer for `reply`, `delete`, `view`, `get`, `download`, `goto`
+and `jump`; usernames, phone numbers, user ids, chat ids and links for `user`,
+`dm`, `channel`/`info`, `join`, `search`/`find` and the admin commands; chat
+titles/ids for `delete_mine`; group types and member targets for `group`;
+topic ids/titles for `topic`; profile subcommands and local file paths for
+`photo`; and local file paths for `file`.
 Message ids complete with or without the leading `#`, and usernames with or
 without the leading `@`.
 
