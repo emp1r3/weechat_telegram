@@ -26,6 +26,7 @@ Everyday use:
     /tg photo <path|delete>
     /tg birthday <YYYY-MM-DD|off>
     /tg channel|info [@username|invite-link|id]
+    /tg members [@username|invite-link|id]
     /tg group [basic|super|forum|channel] "<title>" [@member...]
     /tg topic create <title>
     /tg topic rename [topic-id] <title>
@@ -62,6 +63,10 @@ broadcast channel; quote titles containing spaces and list initial members as
 
 Forum "subchannels" are Telegram topics. Use `/tg topic` from a forum parent
 or topic buffer to create, rename, or delete topics.
+
+`/tg members` lists all members of the current group/channel (or a target given
+by @username, link or id), including display name, usernames, numeric id, phone
+number when visible, and role/flags such as owner, admin, bot, verified, deleted.
 
 Admin commands act on the current group/channel buffer (forum parent and topic
 buffers both refer to their forum). `/tg kick` removes a member; `/tg ban` and
@@ -171,8 +176,12 @@ from telethon.tl.functions.users import GetFullUserRequest
 from telethon.tl.types import (
     Birthday,
     Channel,
+    ChannelParticipantAdmin,
+    ChannelParticipantCreator,
     Chat,
     ChatBannedRights,
+    ChatParticipantAdmin,
+    ChatParticipantCreator,
     InputPhoto,
     InputReplyToMessage,
     InputUserSelf,
@@ -190,7 +199,7 @@ from telethon.tl.types import (
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.25"
+SCRIPT_VERSION = "0.26"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
@@ -212,6 +221,7 @@ COMMAND_USAGE = (
     "name <first> [last] | username <name|off> | bio <text|off> | "
     "photo <path|delete> | birthday <YYYY-MM-DD|off> | "
     "channel|info [@username|invite-link|id] | "
+    "members [@username|invite-link|id] | "
     'group [basic|super|forum|channel] "<title>" [@member...] | '
     "topic create <title> | topic rename [id] <title> | "
     "topic delete [id|title] | "
@@ -3150,6 +3160,172 @@ def mute_rights(until):
     )
 
 
+def member_roles(user, me_id_value=None):
+    participant = getattr(user, "participant", None)
+    roles = []
+    priority = 3
+    role = None
+    if isinstance(
+        participant, (ChannelParticipantCreator, ChatParticipantCreator)
+    ):
+        role = "owner"
+        priority = 0
+    elif isinstance(
+        participant, (ChannelParticipantAdmin, ChatParticipantAdmin)
+    ):
+        role = "admin"
+        priority = 1
+    if role:
+        rank = getattr(participant, "rank", None)
+        if rank:
+            role = "%s (%s)" % (role, rank)
+        roles.append(role)
+    if getattr(user, "bot", False):
+        roles.append("bot")
+        if priority > 2:
+            priority = 2
+    if getattr(user, "verified", False):
+        roles.append("verified")
+    if getattr(user, "deleted", False):
+        roles.append("deleted")
+    if me_id_value is not None and getattr(user, "id", None) == me_id_value:
+        roles.append("me")
+    if not roles:
+        roles.append("member")
+    return ", ".join(roles), priority
+
+
+def member_username_text(user):
+    names = []
+    for name, _editable, _active in entity_username_entries(user):
+        if name and name not in names:
+            names.append(name)
+    if not names:
+        return "-"
+    return ", ".join("@" + name for name in names)
+
+
+def member_phone_text(user):
+    phone = getattr(user, "phone", None)
+    phone = str(phone or "").strip()
+    if not phone:
+        return "-"
+    if not phone.startswith("+"):
+        phone = "+" + phone
+    return phone
+
+
+def format_member_list(title, users, me_id_value=None):
+    entries = []
+    for user in users:
+        role_text, priority = member_roles(user, me_id_value)
+        uid = getattr(user, "id", None)
+        name = entity_name(user) or "?"
+        sort_id = uid if isinstance(uid, int) else 0
+        entries.append(
+            (
+                priority,
+                name.casefold(),
+                sort_id,
+                role_text,
+                name,
+                member_username_text(user),
+                uid,
+                member_phone_text(user),
+            )
+        )
+    entries.sort(key=lambda item: item[:3])
+    lines = ["Members of %s (%d):" % (title, len(entries))]
+    for entry in entries:
+        (
+            _priority, _name_key, _sort_id, role_text, name,
+            usernames, uid, phone,
+        ) = entry
+        lines.append(
+            "  %s: %s | username: %s | id: %s | phone: %s"
+            % (
+                role_text,
+                name,
+                usernames,
+                uid if uid is not None else "?",
+                phone,
+            )
+        )
+    return lines
+
+
+async def resolve_members_target(target, buffer):
+    invite_hash, invite_link = parse_invite_link(target)
+    if invite_hash:
+        try:
+            result = await client(CheckChatInviteRequest(hash=invite_hash))
+        except errors.FloodWaitError as exc:
+            post(
+                notify,
+                "flood wait: retry in %d seconds" % exc.seconds,
+                buffer,
+            )
+            return None
+        except errors.InviteHashExpiredError:
+            post(notify, "invite link expired: %s" % invite_link, buffer)
+            return None
+        except (errors.InviteHashInvalidError, errors.InviteHashEmptyError):
+            post(notify, "invalid invite link: %s" % invite_link, buffer)
+            return None
+        except Exception as exc:
+            post(notify, "member list failed: %s" % exc, buffer)
+            return None
+        entity = getattr(result, "chat", None)
+        if entity is None:
+            post(
+                notify,
+                "join %s before listing members" % invite_link,
+                buffer,
+            )
+        return entity
+    username = normalize_username(target)
+    if not username:
+        post(notify, "channel not found: %s" % target_label(target), buffer)
+        return None
+    return await resolve_entity(username, buffer, kind="channel")
+
+
+async def show_member_list(entity, chat_id, buffer):
+    title = worker_chat_titles.get(chat_id) or (
+        entity_name(entity) if entity is not None else str(chat_id)
+    )
+    if isinstance(entity, User):
+        post(notify, "not a channel/group: %s" % title, buffer)
+        return
+    channel = entity if entity is not None else chat_id
+    try:
+        users = [
+            user
+            async for user in client.iter_participants(channel, aggressive=True)
+        ]
+    except Exception as exc:
+        report_chat_error(exc, "list members of", title, buffer)
+        return
+    lines = format_member_list(title, users, me_id)
+    post(show_user_info, buffer, lines)
+
+
+async def list_members_current(chat_id, buffer):
+    entity = await chat_entity_for(chat_id, buffer)
+    await show_member_list(entity, chat_id, buffer)
+
+
+async def list_members_target(target, buffer):
+    entity = await resolve_members_target(target, buffer)
+    if entity is None:
+        return
+    if isinstance(entity, User):
+        post(notify, "%s is not a channel" % target_label(target), buffer)
+        return
+    chat_id = peer_id_for_chat(entity) or getattr(entity, "id", None)
+    await show_member_list(entity, chat_id, buffer)
+
+
 async def admin_action(chat_id, target, action, seconds, buffer):
     entity = await chat_entity_for(chat_id, buffer)
     title = worker_chat_titles.get(chat_id) or entity_name(entity)
@@ -4060,6 +4236,25 @@ def command_channel(arg, buffer=""):
         notify("not connected (use /tg login or /tg reconnect)", buffer)
         return
     schedule(lookup_channel(target, buffer))
+
+
+def command_members(arg, buffer=""):
+    target = arg.strip()
+    if target:
+        if not worker_ready(buffer):
+            return
+        schedule(list_members_target(target, buffer))
+        return
+    chat_id = buffer_chat_id(buffer)
+    if chat_id is None:
+        notify("not in a telegram group/channel buffer", buffer)
+        return
+    if chat_id > 0:
+        notify("not in a group/channel buffer", buffer)
+        return
+    if not worker_ready(buffer):
+        return
+    schedule(list_members_current(chat_id, buffer))
 
 
 def group_token_is_quoted(token):
@@ -5458,6 +5653,8 @@ def command_cb(data, buffer, args):
         command_user(arg, buffer)
     elif sub in ("channel", "info"):
         command_channel(arg, buffer)
+    elif sub == "members":
+        command_members(arg, buffer)
     elif sub == "me":
         command_me(arg, buffer)
     elif sub == "profile":
@@ -5645,6 +5842,9 @@ def init():
         "channel: show channel/group info (description, invite links, members, flags)\n"
         "  by @username, public link, private invite link, or chat id\n"
         "  without argument, show info for the current channel/group buffer\n"
+        "members: list all members of current group/channel or target\n"
+        "  shows name, usernames, id, phone, and role/flags (owner/admin/bot/etc)\n"
+        "  usage: /tg members [@username|invite-link|id]\n"
         "group: create group/channel: basic, super (default), forum, channel\n"
         "  quote titles with spaces; add initial members as @username/phone/id\n"
         "  usage: /tg group [basic|super|forum|channel] \"<title>\" [@member...]\n"
@@ -5691,6 +5891,7 @@ def init():
         "photo %(filename) || birthday %- || "
         "channel %(telegram_channel_targets) || "
         "info %(telegram_channel_targets) || "
+        "members %(telegram_channel_targets) || "
         "group basic|super|forum|channel %(telegram_group_title) "
         "%(telegram_user_targets)|%* || "
         "topic create|rename|delete %(telegram_topics) %- || "

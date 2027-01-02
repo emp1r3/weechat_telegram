@@ -117,6 +117,7 @@ and in `/tg list`.
 /tg photo <path|delete>
 /tg birthday <YYYY-MM-DD|off>
 /tg channel|info [@username|invite-link|id]
+/tg members [@username|invite-link|id]
 /tg group [basic|super|forum|channel] "<title>" [@member...]
 /tg topic create <title>
 /tg topic rename [topic-id] <title>
@@ -175,6 +176,11 @@ are equivalent to `/tg profile ...`):
 `/tg channel|info <@username|invite-link|id>` shows channel or group
 information including description, usernames, invite links, member count and
 flags; without a target it shows info for the current channel/group buffer.
+`/tg members [@username|invite-link|id]` lists all members of the current
+group/channel (or the given target), with display name, usernames, numeric
+id, phone number when visible, and roles/flags such as owner, admin, bot,
+verified, deleted and me. Listing members may require admin rights on some
+channels.
 `/tg group [basic|super|forum|channel] "<title>" [@member...]` creates a basic
 group, supergroup (default), forum supergroup or broadcast channel. Quote
 titles containing spaces; initial members can be `@username`, phone number or
@@ -229,8 +235,8 @@ Tab completion is available for `/tg` arguments: chat titles for `open`,
 complete when typed); message ids in the current chat/topic buffer for `reply`,
 `delete`, `view`, `get`, `download`, `goto` and `jump`; usernames, phone
 numbers, user ids, chat ids and links for `user`, `dm`, `channel`/`info`,
-`join`, `search`/`find` and the admin commands; group types and member targets
-for `group`; topic ids/titles for `topic`; profile subcommands for `profile`
+`members`, `join`, `search`/`find` and the admin commands; group types and
+member targets for `group`; topic ids/titles for `topic`; profile subcommands for `profile`
 and local file paths for `profile photo`/`photo`; and local file paths for
 `file`.
 Message ids complete with or without the leading `#`, and usernames with or
