@@ -101,6 +101,10 @@ General. The parent forum buffer lists topics but is not a message target.
 Tab completion works for `/tg` chat targets, group types, forum topics and
 member targets, usernames, phone numbers, user ids, message ids in the current
 buffer, and `/tg file` paths.
+
+In chat and topic buffers, type `@` and press Tab to complete known users by
+username, display name or numeric user id. Users with a username are tagged as
+`@username`; other users are sent as a Telegram mention link by id.
 """
 
 import asyncio
@@ -175,7 +179,7 @@ from telethon.tl.types import (
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.21"
+SCRIPT_VERSION = "0.22"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
@@ -259,6 +263,7 @@ completion_usernames = set()  # known usernames for tab completion
 completion_phones = set()     # known phone numbers for tab completion
 completion_user_ids = set()   # known numeric user ids for tab completion
 completion_links = set()      # known invite/public links for tab completion
+completion_mentions = {}      # user_id -> (display name, main username)
 last_buffer = None
 root_buffer = None         # "telegram" root buffer, parent of chat buffers
 
@@ -283,6 +288,7 @@ message_cache = {}         # chat_id -> {message_id: (out, author, summary) or N
 user_cache = {}            # user_id -> User entity, learned from messages
 user_cache_by_username = {}  # lowercase username -> user_id, learned from messages
 completion_reported = set()  # (kind, value) already sent to main thread
+reported_mention_users = {}  # user_id -> (name, username) already sent
 MESSAGE_CACHE_LIMIT = 500
 USER_CACHE_LIMIT = 500
 REPLY_QUOTE_LIMIT = 60
@@ -334,6 +340,21 @@ def remember_completion_targets(usernames=(), phones=(), user_ids=(), links=()):
         link = str(link or "").strip()
         if link:
             completion_links.add(link)
+
+
+def remember_mention_user(user_id, name, username=""):
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return
+    if uid <= 0:
+        return
+    name = str(name or "").strip()
+    username = str(username or "").strip()
+    completion_mentions[uid] = (name, username)
+    completion_user_ids.add(str(uid))
+    if username:
+        completion_usernames.add(username)
 
 
 def notify(text, buffer=""):
@@ -572,6 +593,27 @@ def report_completion_values(usernames=(), phones=(), user_ids=(), links=()):
         )
 
 
+def report_mention_user(user_id, user):
+    if user is None:
+        return
+    uid = getattr(user, "id", None)
+    if uid is None:
+        uid = user_id
+    try:
+        uid = int(uid)
+    except (TypeError, ValueError):
+        return
+    if uid <= 0:
+        return
+    name = entity_name(user)
+    username = entity_username(user) or ""
+    signature = (name, username)
+    if reported_mention_users.get(uid) == signature:
+        return
+    reported_mention_users[uid] = signature
+    post(remember_mention_user, uid, name, username)
+
+
 def report_completion_entity(entity, user_id=None):
     if entity is None:
         return
@@ -594,6 +636,7 @@ def report_completion_entity(entity, user_id=None):
             uid = user_id
         if uid is not None:
             user_ids.append(str(uid))
+        report_mention_user(uid, entity)
     invite = getattr(entity, "invite_link", None)
     if invite:
         links.append(str(invite))
@@ -3428,6 +3471,12 @@ def ensure_buffer(chat_key, title=None):
     weechat.buffer_set(buffer, "localvar_set_chat_id", str(base_chat_id(chat_key)))
     if isinstance(chat_key, tuple):
         weechat.buffer_set(buffer, "localvar_set_topic_id", str(chat_key[1]))
+    if isinstance(chat_key, tuple) or chat_key not in forum_chat_ids:
+        weechat.buffer_set(
+            buffer,
+            "localvar_set_completion_default_template",
+            "%(telegram_mentions)",
+        )
     # Place normal chats after all Telegram buffers. Topic buffers stay directly
     # after their forum group buffer, together with the group's other topics.
     anchors = [root_buffer] + list(buffers.values())
@@ -4348,7 +4397,7 @@ def open_dm_buffer(user_id, title, message_text=""):
         weechat.buffer_set(buffer, "display", "1")
     request_history(user_id)
     if message_text and worker is not None and worker.is_alive():
-        schedule(send_message(user_id, message_text))
+        schedule(send_message(user_id, prepare_message_text(message_text)))
 
 
 def command_dm(arg, buffer=""):
@@ -4435,7 +4484,7 @@ def input_cb(data, buffer, input_data):
     chat_key = active_chat_key(buffer)
     text = input_data.strip()
     if chat_key is not None and text:
-        schedule(send_message(chat_key, text))
+        schedule(send_message(chat_key, prepare_message_text(text)))
     return weechat.WEECHAT_RC_OK
 
 
@@ -4734,7 +4783,11 @@ def command_reply(arg, buffer):
     if message_id is None or not text.strip():
         notify("usage: /tg reply <message id> <text>", buffer)
         return
-    schedule(send_message(chat_key, text.strip(), reply_to=message_id))
+    schedule(
+        send_message(
+            chat_key, prepare_message_text(text.strip()), reply_to=message_id
+        )
+    )
 
 
 def completion_chats_cb(data, completion_item, buffer, completion):
@@ -4754,6 +4807,107 @@ def completion_add(completion, word):
         weechat.completion_list_add(
             completion, word, 0, weechat.WEECHAT_LIST_POS_SORT
         )
+
+
+def mention_replacement(user_id, name="", username=""):
+    username = str(username or "").strip().lstrip("@")
+    if username:
+        return "@" + username
+    label = str(name or user_id).strip()
+    label = label.replace("\n", " ").replace("[", "(").replace("]", ")")
+    if not label:
+        label = str(user_id)
+    if not label.startswith("@"):
+        label = "@" + label
+    return "[%s](tg://user?id=%d)" % (label, user_id)
+
+
+def prepare_message_text(text):
+    """Replace completed @display/@id aliases with Telegram mentions."""
+    if not text or "@" not in text:
+        return text
+    aliases = {}
+    known_usernames = {
+        str(name).strip().lstrip("@")
+        for name in completion_usernames
+        if str(name).strip().lstrip("@")
+    }
+    for _uid, (_name, username) in completion_mentions.items():
+        username = str(username or "").strip().lstrip("@")
+        if username:
+            known_usernames.add(username)
+    for value in completion_user_ids:
+        try:
+            uid = int(value)
+        except (TypeError, ValueError):
+            continue
+        if uid <= 0:
+            continue
+        name, username = completion_mentions.get(uid, ("", ""))
+        aliases.setdefault(
+            str(uid), mention_replacement(uid, name, username)
+        )
+    for uid, (name, username) in completion_mentions.items():
+        try:
+            uid = int(uid)
+        except (TypeError, ValueError):
+            continue
+        if uid <= 0:
+            continue
+        replacement = mention_replacement(uid, name, username)
+        aliases.setdefault(str(uid), replacement)
+        display = str(name or "").strip()
+        if not display or display == str(uid):
+            continue
+        if display in known_usernames:
+            continue
+        aliases.setdefault(display, replacement)
+    if not aliases:
+        return text
+    keys = sorted(aliases, key=len, reverse=True)
+    pattern = re.compile(
+        r"(?<![\w@])@("
+        + "|".join(re.escape(key) for key in keys)
+        + r")(?!\w)"
+    )
+    return pattern.sub(lambda match: aliases[match.group(1)], text)
+
+
+def completion_mentions_cb(data, completion_item, buffer, completion):
+    if active_chat_key(buffer) is None:
+        return weechat.WEECHAT_RC_OK
+    get_string = getattr(weechat, "completion_get_string", None)
+    if get_string is not None:
+        base_word = get_string(completion, "base_word") or ""
+        if not base_word.startswith("@"):
+            return weechat.WEECHAT_RC_OK
+    seen = set()
+
+    def add_mention(word):
+        word = str(word or "").strip()
+        if not word or word in seen:
+            return
+        seen.add(word)
+        completion_add(completion, word)
+
+    for name in sorted(completion_usernames):
+        add_mention("@" + str(name))
+    for value in sorted(completion_user_ids):
+        try:
+            uid = int(value)
+        except (TypeError, ValueError):
+            continue
+        if uid > 0:
+            add_mention("@%d" % uid)
+    for uid, (name, username) in sorted(completion_mentions.items()):
+        username = str(username or "").strip().lstrip("@")
+        if username:
+            add_mention("@" + username)
+        display = str(name or "").strip()
+        if display:
+            add_mention("@" + display)
+        add_mention("@%d" % int(uid))
+    return weechat.WEECHAT_RC_OK
 
 
 def completion_chat_ids():
@@ -5086,6 +5240,11 @@ def init():
             "telegram_topics",
             "Telegram topics in current forum",
             "completion_topics_cb",
+        ),
+        (
+            "telegram_mentions",
+            "Telegram users to mention in current chat",
+            "completion_mentions_cb",
         ),
     ):
         weechat.hook_completion(name, description, callback, "")

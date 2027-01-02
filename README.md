@@ -191,6 +191,12 @@ file paths for `file`.
 Message ids complete with or without the leading `#`, and usernames with or
 without the leading `@`.
 
+In chat and topic buffers, type `@` and press Tab to complete known Telegram
+users by username, display name or numeric user id. Users with a username are
+sent as `@username` (including when completed by display name or id); users
+without a username are sent as a Telegram mention link by id so they are still
+tagged.
+
 ## Links
 
 - [WeeChat documentation](https://weechat.org/doc/)
