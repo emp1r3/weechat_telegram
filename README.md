@@ -4,6 +4,8 @@
 
 # weechat_telegram
 
+Official group chat: [https://t.me/weechat_telegram](https://t.me/weechat_telegram)
+
 Minimal Telegram user client for [WeeChat](https://weechat.org/) using
 [Telethon](https://docs.telethon.dev/).
 
@@ -285,3 +287,12 @@ tagged.
 - [WeeChat documentation](https://weechat.org/doc/)
 - [Telethon documentation](https://docs.telethon.dev/)
 - [Telegram API credentials](https://my.telegram.org/apps)
+
+## Credits and disclaimer
+
+- The WeeChat logo is © Sébastien Helleu (FlashCode), licensed under
+  [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+  The project logo modifies it by combining it with a Telegram logo.
+- Telegram and the Telegram logo are trademarks of Telegram FZ-LLC.
+- This project is unofficial and is not affiliated with, sponsored by, or
+  endorsed by Telegram or the WeeChat project.
