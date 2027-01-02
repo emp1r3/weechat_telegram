@@ -217,6 +217,7 @@ history_exhausted = set()  # chat/topic keys with no older messages left
 display_lines = {}         # chat/topic key -> [(timestamp, tags, line)]
 pending_scroll = {}        # buffer -> remaining checks after a scroll-up command
 pending_top = set()        # buffers to scroll to top after the next redraw
+pending_bottom = set()     # buffers to scroll to bottom after the next redraw
 redrawing = 0              # >0 while a chat buffer is being re-rendered
 forum_chat_ids = set()     # forum group chat ids
 main_forum_topics = {}     # forum chat_id -> {topic_id: title}
@@ -782,6 +783,7 @@ def apply_forum_topics(chat_id, topics):
                 buffer_chats.pop(buffer, None)
                 pending_scroll.pop(buffer, None)
                 pending_top.discard(buffer)
+                pending_bottom.discard(buffer)
                 close = getattr(weechat, "buffer_close", None)
                 if close:
                     try:
@@ -1090,7 +1092,9 @@ async def download_attachment(chat_key, message_id, media_dir, launch):
         post(notify, "download failed: %s" % exc)
 
 
-async def load_history(chat_key, limit, before_id=None, older=False):
+async def load_history(
+    chat_key, limit, before_id=None, older=False, scroll_top=True
+):
     chat_id = base_chat_id(chat_key)
     topic_id = topic_id_of(chat_key)
     kwargs = {"reply_to": topic_id} if topic_id is not None else {}
@@ -1143,7 +1147,15 @@ async def load_history(chat_key, limit, before_id=None, older=False):
             default=None,
         )
         exhausted = raw_count < limit
-        post(show_history, chat_key, lines, oldest_id, exhausted, older)
+        post(
+            show_history,
+            chat_key,
+            lines,
+            oldest_id,
+            exhausted,
+            older,
+            scroll_top,
+        )
     except Exception as exc:
         post(history_failed, chat_key, str(exc))
 
@@ -3063,6 +3075,7 @@ def remove_left_chat(chat_id):
             buffer_chats.pop(buffer, None)
             pending_scroll.pop(buffer, None)
             pending_top.discard(buffer)
+            pending_bottom.discard(buffer)
             close = getattr(weechat, "buffer_close", None)
             if close:
                 try:
@@ -3134,7 +3147,7 @@ def show_user_media(buffer, username, paths):
     open_media(paths[0], buffer)
 
 
-def redraw_chat(chat_key):
+def redraw_chat(chat_key, scroll_top=True):
     global redrawing
     buffer = buffers.get(chat_key)
     if not buffer:
@@ -3146,13 +3159,23 @@ def redraw_chat(chat_key):
             weechat.prnt_date_tags(buffer, timestamp, tags, line)
         if buffer == weechat.current_buffer():
             # WeeChat only recalculates scroll state when the buffer is drawn,
-            # so scroll to the newly loaded older page on the next timer tick.
-            pending_top.add(buffer)
+            # so scroll on the next timer tick after a re-render.
+            if scroll_top:
+                pending_top.add(buffer)
+            else:
+                pending_bottom.add(buffer)
     finally:
         redrawing -= 1
 
 
-def show_history(chat_key, lines, oldest_id=None, exhausted=True, older=False):
+def show_history(
+    chat_key,
+    lines,
+    oldest_id=None,
+    exhausted=True,
+    older=False,
+    scroll_top=True,
+):
     history_loading.discard(chat_key)
     if oldest_id is not None:
         history_oldest[chat_key] = oldest_id
@@ -3168,7 +3191,7 @@ def show_history(chat_key, lines, oldest_id=None, exhausted=True, older=False):
     if older:
         if entries:
             display_lines.setdefault(chat_key, [])[0:0] = entries
-            redraw_chat(chat_key)
+            redraw_chat(chat_key, scroll_top=scroll_top)
         return
     for timestamp, tags, line in entries:
         display_lines.setdefault(chat_key, []).append(
@@ -3769,6 +3792,7 @@ def close_cb(data, buffer):
         return weechat.WEECHAT_RC_OK
     pending_scroll.pop(buffer, None)
     pending_top.discard(buffer)
+    pending_bottom.discard(buffer)
     chat_key = buffer_chats.pop(buffer, None)
     if chat_key is not None:
         buffers.pop(chat_key, None)
@@ -3780,33 +3804,87 @@ def close_cb(data, buffer):
     return weechat.WEECHAT_RC_OK
 
 
-def request_history(chat_key):
+def line_message_id(line):
+    if not line:
+        return None
+    match = re.match(r"^\[edited #(\d+)\]", line)
+    if match:
+        return int(match.group(1))
+    match = re.match(r"^#(\d+)\b", line)
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def oldest_displayed_message_id(chat_key):
+    ids = []
+    for _timestamp, _tags, line in display_lines.get(chat_key) or []:
+        message_id = line_message_id(line)
+        if message_id is not None:
+            ids.append(message_id)
+    return min(ids) if ids else None
+
+
+def schedule_history(chat_key, before_id=None, older=False, scroll_top=True):
+    history_loaded.add(chat_key)
+    limit = history_limit()
+    if limit <= 0:
+        return
+    history_loading.add(chat_key)
+    schedule(
+        load_history(
+            chat_key,
+            limit,
+            before_id=before_id,
+            older=older,
+            scroll_top=scroll_top,
+        )
+    )
+
+
+def request_history(chat_key, scroll_top=False):
     if chat_key in history_loaded:
         return
     if worker is None or not worker.is_alive():
         return
-    history_loaded.add(chat_key)
-    limit = history_limit()
-    if limit > 0:
-        history_loading.add(chat_key)
-        schedule(load_history(chat_key, limit))
+    oldest_id = oldest_displayed_message_id(chat_key)
+    if oldest_id is not None:
+        schedule_history(
+            chat_key,
+            before_id=oldest_id,
+            older=True,
+            scroll_top=scroll_top,
+        )
+    else:
+        schedule_history(chat_key)
 
 
 def request_older(chat_key):
     if worker is None or not worker.is_alive():
         return
-    if chat_key not in history_loaded:
-        return
     if chat_key in history_loading or chat_key in history_exhausted:
+        return
+    if chat_key not in history_loaded:
+        oldest_id = oldest_displayed_message_id(chat_key)
+        if oldest_id is not None:
+            schedule_history(
+                chat_key,
+                before_id=oldest_id,
+                older=True,
+                scroll_top=True,
+            )
+        else:
+            request_history(chat_key)
         return
     oldest_id = history_oldest.get(chat_key)
     if oldest_id is None:
         return
-    limit = history_limit()
-    if limit <= 0:
-        return
-    history_loading.add(chat_key)
-    schedule(load_history(chat_key, limit, before_id=oldest_id, older=True))
+    schedule_history(
+        chat_key,
+        before_id=oldest_id,
+        older=True,
+        scroll_top=True,
+    )
 
 
 def scroll_is_up(command):
@@ -3843,23 +3921,27 @@ def scroll_down_command_cb(data, buffer, command):
 
 def apply_pending_top():
     global redrawing
-    for buffer in list(pending_top):
-        pending_top.discard(buffer)
-        chat_key = active_chat_key(buffer)
-        if chat_key is None:
-            continue
-        window = weechat.window_search_with_buffer(buffer)
-        if not window:
-            continue
-        redrawing += 1
-        try:
-            number = weechat.window_get_integer(window, "number")
-            command = "/window scroll_top"
-            if number:
-                command += " -window %d" % number
-            weechat.command(buffer, command)
-        finally:
-            redrawing -= 1
+    for pending, command_name in (
+        (pending_top, "/window scroll_top"),
+        (pending_bottom, "/window scroll_bottom"),
+    ):
+        for buffer in list(pending):
+            pending.discard(buffer)
+            chat_key = active_chat_key(buffer)
+            if chat_key is None:
+                continue
+            window = weechat.window_search_with_buffer(buffer)
+            if not window:
+                continue
+            redrawing += 1
+            try:
+                number = weechat.window_get_integer(window, "number")
+                command = command_name
+                if number:
+                    command += " -window %d" % number
+                weechat.command(buffer, command)
+            finally:
+                redrawing -= 1
 
 
 def timer_cb(data, remaining):
@@ -3888,7 +3970,7 @@ def timer_cb(data, remaining):
 
     for buffer, checks in list(pending_scroll.items()):
         pending_scroll.pop(buffer, None)
-        if redrawing or buffer in pending_top:
+        if redrawing or buffer in pending_top or buffer in pending_bottom:
             continue
         chat_key = active_chat_key(buffer)
         if chat_key is None:
