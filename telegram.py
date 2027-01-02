@@ -17,6 +17,14 @@ Everyday use:
     /tg list [filter]
     /tg open <id|title>
     /tg user <@username> [photo|media]
+    /tg me [photo|media]
+    /tg profile [name <first> [last] | username <name|off> | bio <text|off> |
+                 photo <path|delete> | birthday <YYYY-MM-DD|off>]
+    /tg name <first> [last]
+    /tg username <name|off>
+    /tg bio <text|off>
+    /tg photo <path|delete>
+    /tg birthday <YYYY-MM-DD|off>
     /tg channel|info [@username|invite-link|id]
     /tg group [basic|super|forum|channel] "<title>" [@member...]
     /tg topic create <title>
@@ -115,6 +123,11 @@ from telethon.tl.functions.channels import (
     JoinChannelRequest,
     LeaveChannelRequest,
 )
+from telethon.tl.functions.account import (
+    UpdateBirthdayRequest,
+    UpdateProfileRequest,
+    UpdateUsernameRequest,
+)
 from telethon.tl.functions.contacts import ResolvePhoneRequest
 from telethon.tl.functions.messages import (
     CheckChatInviteRequest,
@@ -127,11 +140,17 @@ from telethon.tl.functions.messages import (
     ImportChatInviteRequest,
     SendMessageRequest,
 )
+from telethon.tl.functions.photos import (
+    DeletePhotosRequest as DeleteProfilePhotosRequest,
+    UploadProfilePhotoRequest,
+)
 from telethon.tl.functions.users import GetFullUserRequest
 from telethon.tl.types import (
+    Birthday,
     Channel,
     Chat,
     ChatBannedRights,
+    InputPhoto,
     InputReplyToMessage,
     InputUserSelf,
     MessageActionTopicCreate,
@@ -148,7 +167,7 @@ from telethon.tl.types import (
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.19"
+SCRIPT_VERSION = "0.20"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
@@ -164,6 +183,11 @@ DEFAULTS = {
 COMMAND_USAGE = (
     "login [phone] | code <code> | password <pw> | list [filter] | "
     "open <id|title> | user <@username|+phone|id> [photo|media] | "
+    "me [photo|media] | profile [name <first> [last] | "
+    "username <name|off> | bio <text|off> | photo <path|delete> | "
+    "birthday <YYYY-MM-DD|off>] | "
+    "name <first> [last] | username <name|off> | bio <text|off> | "
+    "photo <path|delete> | birthday <YYYY-MM-DD|off> | "
     "channel|info [@username|invite-link|id] | "
     'group [basic|super|forum|channel] "<title>" [@member...] | '
     "topic create <title> | topic rename [id] <title> | "
@@ -1309,9 +1333,15 @@ def format_user_info(
     username=None,
     full_error=None,
     common_error=None,
+    heading=None,
 ):
     requested = username or entity_username(user)
-    lines = ["User info for %s:" % target_label(requested)] if requested else ["User info:"]
+    if heading:
+        lines = [heading]
+    elif requested:
+        lines = ["User info for %s:" % target_label(requested)]
+    else:
+        lines = ["User info:"]
     user_id = getattr(user, "id", None)
     lines.append("ID: %s" % (user_id if user_id is not None else "?"))
     lines.append("Name: %s" % entity_name(user))
@@ -1920,7 +1950,9 @@ async def lookup_user(username, buffer):
     )
 
 
-async def view_user_media(username, media_dir, buffer, all_photos):
+async def view_user_media(
+    username, media_dir, buffer, all_photos, label=None
+):
     user = await resolve_user(username, buffer)
     if user is None:
         return
@@ -1941,11 +1973,234 @@ async def view_user_media(username, media_dir, buffer, all_photos):
             if downloaded:
                 paths.append(os.path.abspath(downloaded))
         if not paths:
-            post(notify, "no profile photos found for @%s" % username, buffer)
+            post(
+                notify,
+                "no profile photos found for %s"
+                % (label or "@%s" % username),
+                buffer,
+            )
             return
-        post(show_user_media, buffer, username, paths)
+        post(show_user_media, buffer, username, paths, label)
     except Exception as exc:
         post(notify, "profile media download failed: %s" % exc, buffer)
+
+
+def format_own_profile(user, full, full_error=None):
+    return format_user_info(
+        user,
+        full,
+        None,
+        heading="My profile:",
+        full_error=full_error,
+    )
+
+
+def forget_username_cache(user_id):
+    if user_id is None:
+        return
+    for name, uid in list(user_cache_by_username.items()):
+        if uid == user_id:
+            user_cache_by_username.pop(name, None)
+
+
+def forget_completion_usernames(names):
+    for name in names:
+        name = str(name or "").strip()
+        if not name:
+            continue
+        completion_usernames.discard(name)
+        completion_reported.discard(("username", name.lower()))
+
+
+async def fetch_own_profile():
+    me = await client.get_me()
+    if me is None:
+        raise RuntimeError("not logged in")
+    full = None
+    full_error = None
+    try:
+        result = await client(GetFullUserRequest(InputUserSelf()))
+        full = getattr(result, "full_user", result)
+    except errors.FloodWaitError:
+        raise
+    except Exception as exc:
+        full_error = str(exc)
+    return me, full, full_error
+
+
+async def publish_own_profile(buffer, action=None):
+    try:
+        me, full, full_error = await fetch_own_profile()
+    except errors.FloodWaitError as exc:
+        post(notify, "flood wait: retry in %d seconds" % exc.seconds, buffer)
+        return
+    except Exception as exc:
+        prefix = (action + "; ") if action else ""
+        post(notify, "%sprofile refresh failed: %s" % (prefix, exc), buffer)
+        return
+    cache_put_user(getattr(me, "id", None), me)
+    if action:
+        post(notify, action, buffer)
+    post(
+        show_user_info,
+        buffer,
+        format_own_profile(me, full, full_error=full_error),
+    )
+
+
+async def view_own_profile(buffer):
+    await publish_own_profile(buffer)
+
+
+def profile_error_message(action, exc):
+    if isinstance(exc, errors.FloodWaitError):
+        return "flood wait: retry in %d seconds" % exc.seconds
+    if isinstance(exc, errors.UsernameOccupiedError):
+        return "username already taken"
+    if isinstance(exc, errors.UsernameNotModifiedError):
+        return "username unchanged"
+    if isinstance(exc, errors.UsernameInvalidError):
+        return "invalid username"
+    if isinstance(exc, errors.UsernamePurchaseAvailableError):
+        return "username is not available"
+    if isinstance(exc, errors.FirstNameInvalidError):
+        return "invalid first name"
+    if isinstance(exc, errors.AboutTooLongError):
+        return "bio too long (maximum 70 characters)"
+    photo_errors = tuple(
+        cls
+        for cls in (
+            getattr(errors, "PhotoInvalidError", None),
+            getattr(errors, "PhotoInvalidDimensionsError", None),
+            getattr(errors, "PhotoExtInvalidError", None),
+            getattr(errors, "PhotoContentTypeInvalidError", None),
+            getattr(errors, "PhotoFileMissingError", None),
+            getattr(errors, "PhotoIdInvalidError", None),
+        )
+        if cls is not None
+    )
+    if photo_errors and isinstance(exc, photo_errors):
+        return "invalid profile photo: %s" % exc
+    return "%s failed: %s" % (action, exc)
+
+
+async def update_own_name(first_name, last_name, buffer):
+    try:
+        me, full, _full_error = await fetch_own_profile()
+        current_last = getattr(me, "last_name", None) or ""
+        value_last = current_last if last_name is None else last_name
+        kwargs = {"first_name": first_name, "last_name": value_last}
+        if full is not None:
+            kwargs["about"] = getattr(full, "about", None) or ""
+        await client(UpdateProfileRequest(**kwargs))
+    except Exception as exc:
+        post(notify, profile_error_message("name update", exc), buffer)
+        return
+    await publish_own_profile(buffer, "profile name updated")
+
+
+async def update_own_bio(about, buffer):
+    try:
+        me, _full, _full_error = await fetch_own_profile()
+        await client(
+            UpdateProfileRequest(
+                first_name=getattr(me, "first_name", None) or "",
+                last_name=getattr(me, "last_name", None) or "",
+                about=about,
+            )
+        )
+    except Exception as exc:
+        post(notify, profile_error_message("bio update", exc), buffer)
+        return
+    await publish_own_profile(
+        buffer,
+        "profile bio cleared" if not about else "profile bio updated",
+    )
+
+
+async def update_own_username(username, buffer):
+    try:
+        me = await client.get_me()
+        if me is None:
+            raise RuntimeError("not logged in")
+        old_names = [
+            name for name, _editable, _active in entity_username_entries(me)
+        ]
+        await client(UpdateUsernameRequest(username=username))
+        forget_username_cache(getattr(me, "id", None))
+        if old_names:
+            post(forget_completion_usernames, old_names)
+    except errors.UsernameNotModifiedError:
+        post(notify, "username unchanged", buffer)
+        return
+    except Exception as exc:
+        post(notify, profile_error_message("username update", exc), buffer)
+        return
+    label = "@" + username if username else "none"
+    await publish_own_profile(buffer, "profile username set to %s" % label)
+
+
+async def update_own_birthday(birthday, buffer):
+    try:
+        await client(UpdateBirthdayRequest(birthday=birthday))
+    except Exception as exc:
+        post(
+            notify,
+            profile_error_message("birthday update", exc),
+            buffer,
+        )
+        return
+    await publish_own_profile(
+        buffer,
+        "profile birthday cleared"
+        if birthday is None
+        else "profile birthday updated",
+    )
+
+
+async def upload_own_photo(path, buffer):
+    try:
+        uploaded = await client.upload_file(path)
+        await client(UploadProfilePhotoRequest(file=uploaded))
+    except Exception as exc:
+        post(notify, profile_error_message("photo update", exc), buffer)
+        return
+    await publish_own_profile(buffer, "profile photo updated")
+
+
+async def delete_own_photo(buffer):
+    try:
+        _me, full, _full_error = await fetch_own_profile()
+        photo = (
+            getattr(full, "profile_photo", None)
+            if full is not None
+            else None
+        )
+        if photo is None or getattr(photo, "id", None) is None:
+            photos = await client.get_profile_photos("me", limit=1)
+            photo = photos[0] if photos else None
+        photo_id = getattr(photo, "id", None)
+        access_hash = getattr(photo, "access_hash", None)
+        if photo_id is None or access_hash is None:
+            post(notify, "no profile photo set", buffer)
+            return
+        await client(
+            DeleteProfilePhotosRequest(
+                id=[
+                    InputPhoto(
+                        id=photo_id,
+                        access_hash=access_hash,
+                        file_reference=(
+                            getattr(photo, "file_reference", None) or b""
+                        ),
+                    )
+                ]
+            )
+        )
+    except Exception as exc:
+        post(notify, profile_error_message("photo delete", exc), buffer)
+        return
+    await publish_own_profile(buffer, "profile photo deleted")
 
 
 async def fetch_channel_full(entity):
@@ -3137,9 +3392,10 @@ def media_ready(path, launch, buffer=""):
         open_media(path, buffer)
 
 
-def show_user_media(buffer, username, paths):
+def show_user_media(buffer, username, paths, label=None):
     notify(
-        "Profile photos for @%s: %d" % (username, len(paths)),
+        "Profile photos for %s: %d"
+        % (label or "@%s" % username, len(paths)),
         buffer,
     )
     for path in paths:
@@ -3407,6 +3663,195 @@ def parse_group_args(arg):
     if any(not member for member in members):
         return None
     return kind, title, members
+
+
+PROFILE_CLEAR_VALUES = ("off", "none", "clear", "remove", "delete", "-")
+PROFILE_USAGE = (
+    "usage: /tg profile [name <first> [last] | username <name|off> | "
+    "bio <text|off> | photo <path|delete> | birthday <YYYY-MM-DD|off>]"
+)
+
+
+def worker_ready(buffer):
+    if worker is None or not worker.is_alive():
+        notify("not connected (use /tg login or /tg reconnect)", buffer)
+        return False
+    return True
+
+
+def parse_profile_name(arg):
+    try:
+        parts = shlex.split(arg, posix=False)
+    except ValueError:
+        return None
+    parts = [unquote_group_token(part).strip() for part in parts]
+    if not parts:
+        return None
+    first = parts[0]
+    if not first or first in ("-",):
+        return None
+    if len(parts) == 1:
+        return first, None
+    last = " ".join(parts[1:]).strip()
+    if last == "-":
+        last = ""
+    return first, last
+
+
+def parse_birthday_arg(value):
+    raw = value.strip()
+    if raw.lower() in PROFILE_CLEAR_VALUES:
+        return True, None
+    match = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", raw)
+    if match:
+        year, month, day = (int(part) for part in match.groups())
+        try:
+            datetime.date(year, month, day)
+        except ValueError:
+            return False, None
+        return True, Birthday(day=day, month=month, year=year)
+    match = re.fullmatch(r"(\d{2})-(\d{2})", raw)
+    if match:
+        month, day = (int(part) for part in match.groups())
+        try:
+            datetime.date(2000, month, day)
+        except ValueError:
+            return False, None
+        return True, Birthday(day=day, month=month)
+    return False, None
+
+
+def command_me(arg, buffer=""):
+    mode = arg.strip().lower()
+    if not mode:
+        command_profile("", buffer)
+        return
+    if mode not in ("photo", "media", "photos"):
+        notify("usage: /tg me [photo|media]", buffer)
+        return
+    if not worker_ready(buffer):
+        return
+    media_dir = os.path.expanduser(
+        option("media_dir").strip() or DEFAULTS["media_dir"]
+    )
+    schedule(
+        view_user_media(
+            "me",
+            media_dir,
+            buffer,
+            all_photos=mode in ("media", "photos"),
+            label="your profile",
+        )
+    )
+
+
+def command_profile(arg, buffer=""):
+    raw = arg.strip()
+    parts = raw.split(None, 1)
+    sub = parts[0].lower() if parts else ""
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    if not sub or sub in ("show", "view"):
+        if rest:
+            notify(PROFILE_USAGE, buffer)
+            return
+        if not worker_ready(buffer):
+            return
+        schedule(view_own_profile(buffer))
+        return
+    if sub in ("name", "nick", "nickname"):
+        parsed = parse_profile_name(rest)
+        if parsed is None:
+            notify(
+                "usage: /tg name <first-name> [last-name] "
+                "(use - to clear the last name)",
+                buffer,
+            )
+            return
+        first_name, last_name = parsed
+        if len(first_name) > 64 or (
+            last_name is not None and len(last_name) > 64
+        ):
+            notify(
+                "name is too long (maximum 64 characters per part)",
+                buffer,
+            )
+            return
+        if not worker_ready(buffer):
+            return
+        schedule(update_own_name(first_name, last_name, buffer))
+        return
+    if sub == "username":
+        if not rest:
+            notify("usage: /tg username <name|off>", buffer)
+            return
+        if rest.lower() in PROFILE_CLEAR_VALUES:
+            username = ""
+        else:
+            if len(rest.split()) != 1:
+                notify("invalid username: no spaces allowed", buffer)
+                return
+            username = normalize_username(rest)
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,31}", username):
+                notify(
+                    "invalid username: use a letter followed by letters, "
+                    "digits or underscores (maximum 32 characters)",
+                    buffer,
+                )
+                return
+        if not worker_ready(buffer):
+            return
+        schedule(update_own_username(username, buffer))
+        return
+    if sub in ("bio", "about"):
+        if not rest:
+            notify("usage: /tg bio <text|off>", buffer)
+            return
+        about = "" if rest.lower() in PROFILE_CLEAR_VALUES else rest
+        if len(about) > 70:
+            notify("bio is too long (maximum 70 characters)", buffer)
+            return
+        if not worker_ready(buffer):
+            return
+        schedule(update_own_bio(about, buffer))
+        return
+    if sub in ("photo", "picture", "avatar"):
+        if not rest:
+            notify("usage: /tg photo <path|delete>", buffer)
+            return
+        if rest.lower() in PROFILE_CLEAR_VALUES:
+            if not worker_ready(buffer):
+                return
+            schedule(delete_own_photo(buffer))
+            return
+        path = (
+            unquote_group_token(rest)
+            if group_token_is_quoted(rest)
+            else rest
+        )
+        path = os.path.abspath(os.path.expanduser(path))
+        if not os.path.isfile(path):
+            notify("file not found: %s" % path, buffer)
+            return
+        if not worker_ready(buffer):
+            return
+        schedule(upload_own_photo(path, buffer))
+        return
+    if sub in ("birthday", "birthdate"):
+        if not rest:
+            notify("usage: /tg birthday <YYYY-MM-DD|MM-DD|off>", buffer)
+            return
+        ok, birthday = parse_birthday_arg(rest)
+        if not ok:
+            notify(
+                "invalid birthday: use YYYY-MM-DD, MM-DD or off",
+                buffer,
+            )
+            return
+        if not worker_ready(buffer):
+            return
+        schedule(update_own_birthday(birthday, buffer))
+        return
+    notify(PROFILE_USAGE, buffer)
 
 
 def command_group(arg, buffer=""):
@@ -4276,6 +4721,12 @@ def command_cb(data, buffer, args):
         command_user(arg, buffer)
     elif sub in ("channel", "info"):
         command_channel(arg, buffer)
+    elif sub == "me":
+        command_me(arg, buffer)
+    elif sub == "profile":
+        command_profile(arg, buffer)
+    elif sub in ("name", "username", "bio", "photo", "birthday"):
+        command_profile((sub + (" " + arg if arg else "")).strip(), buffer)
     elif sub == "group":
         command_group(arg, buffer)
     elif sub == "topic":
@@ -4434,6 +4885,10 @@ def init():
         "user: look up a user by @username, phone number or user id\n"
         "  (usernames, bio, common groups, flags, location/country)\n"
         "  add photo to open the current profile photo, or media for all profile photos\n"
+        "me: show your own profile; add photo or media to download your profile photos\n"
+        "profile: view or change your profile: name <first> [last] (use - to clear\n"
+        "  last name), username <name|off>, bio <text|off>, photo <path|delete>,\n"
+        "  birthday <YYYY-MM-DD|off>; shortcuts: name, username, bio, photo, birthday\n"
         "channel: show channel/group info (description, invite links, members, flags)\n"
         "  by @username, public link, private invite link, or chat id\n"
         "  without argument, show info for the current channel/group buffer\n"
@@ -4464,6 +4919,11 @@ def init():
         "login || code || password || list %(telegram_chats) || "
         "open %(telegram_chats) || "
         "user %(telegram_user_targets) photo|media || "
+        "me photo|media || "
+        "profile name|username|bio|birthday|photo %- || "
+        "profile photo %(filename) || "
+        "name %- || username %- || bio %- || "
+        "photo %(filename) || birthday %- || "
         "channel %(telegram_channel_targets) || "
         "info %(telegram_channel_targets) || "
         "group basic|super|forum|channel %(telegram_group_title) "

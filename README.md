@@ -76,6 +76,14 @@ Or set the `phone` option above and use `/tg login` without an argument.
 /tg list [filter]
 /tg open <id|title>
 /tg user <@username|+phone|id> [photo|media]
+/tg me [photo|media]
+/tg profile [name <first> [last] | username <name|off> | bio <text|off> |
+            photo <path|delete> | birthday <YYYY-MM-DD|off>]
+/tg name <first-name> [last-name]
+/tg username <name|off>
+/tg bio <text|off>
+/tg photo <path|delete>
+/tg birthday <YYYY-MM-DD|off>
 /tg channel|info [@username|invite-link|id]
 /tg group [basic|super|forum|channel] "<title>" [@member...]
 /tg topic create <title>
@@ -109,6 +117,23 @@ numeric user id. Add `photo` to download and open the current profile photo, or
 `media` to download and open all profile photos (saved under `media_dir`).
 Senders without a public username are shown in messages as `Name (id: 123)` so
 their numeric id can be copied for `/tg user <id>`.
+
+`/tg me` shows your own profile (same detailed fields as `/tg user`, including
+your usernames, bio, birthday and profile photo status). `/tg me photo` or
+`/tg me media` downloads your current or all profile photos.
+
+Your profile can be changed from WeeChat with these commands (the shortcuts
+are equivalent to `/tg profile ...`):
+
+- `/tg profile name <first-name> [last-name]` changes your display name.
+  Quote names containing spaces; omit the last name to keep it, or use `-`
+  to clear the last name.
+- `/tg profile username <name|off>` changes or removes your username.
+- `/tg profile bio <text|off>` changes or clears your bio.
+- `/tg profile photo <path|delete>` uploads a new profile photo from a local
+  image file or deletes the current one.
+- `/tg profile birthday <YYYY-MM-DD|MM-DD|off>` sets or clears your birthday.
+- `/tg profile` without arguments shows your profile, as does `/tg me`.
 
 `/tg channel|info <@username|invite-link|id>` shows channel or group
 information including description, usernames, invite links, member count and
@@ -151,7 +176,8 @@ Tab completion is available for `/tg` arguments: chat titles/ids for `open`,
 chat/topic buffer for `reply`, `delete`, `view`, `get` and `download`;
 usernames, phone numbers, user ids, chat ids and links for `user`, `dm`,
 `channel`/`info`, `join` and the admin commands; group types and member targets
-for `group`; topic ids/titles for `topic`; and local file paths for `file`.
+for `group`; topic ids/titles for `topic`; profile subcommands and local file
+paths for `photo`; and local file paths for `file`.
 Message ids complete with or without the leading `#`, and usernames with or
 without the leading `@`.
 
