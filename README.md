@@ -58,7 +58,8 @@ Use either the manual link or the autoload link. Unload or reload with
 ```
 
 `/tg view` and `/tg get` save attachments to `media_dir`
-(default: `~/.local/share/weechat/telegram-media`).
+(default: `~/.local/share/weechat/telegram-media`). Existing downloads are
+reused on later calls.
 
 ## Login
 
@@ -217,9 +218,10 @@ remove your own account/history.
 `/tg delete_mine [id|title]` deletes all messages you sent in the current or
 selected supergroup (including forum groups). Without an argument it acts on
 the current buffer; `/tg delete all` is a shortcut for the current buffer.
-Telegram requires admin/delete rights; basic groups are not supported. In a
-broadcast channel it deletes all channel posts for everyone (Telegram channels
-have a single posting identity).
+Deleting your own messages works without admin rights by deleting them in
+batches; basic groups are not supported. In a broadcast channel it deletes all
+channel posts for everyone (Telegram channels have a single posting identity
+and require admin rights).
 
 `/tg search <text>` searches the current chat or forum topic for messages
 containing the text; `/tg search from <@username|+phone|id|me> [text]` filters

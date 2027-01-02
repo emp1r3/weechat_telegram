@@ -78,17 +78,18 @@ your own account/history.
 
 `/tg delete` removes the message for everyone (in groups you need permission).
 `/tg delete_mine [id|title]` deletes all messages you sent in the current or
-selected supergroup/forum (Telegram requires admin/delete rights, and basic
+selected supergroup/forum (your own messages do not require admin rights; basic
 groups are not supported). In a broadcast channel it deletes all channel posts
-for everyone (Telegram channels have a single posting identity). `/tg delete
-all` is a shortcut for the current buffer.
+for everyone (Telegram channels have a single posting identity and require
+admin rights). `/tg delete all` is a shortcut for the current buffer.
 
 `/tg file` sends a local file (images as photos, other files are sent as documents).
 `/tg view` downloads the attachment of message #id to the `media_dir` option
 (`plugins.var.python.telegram.media_dir`, default
 `~/.local/share/weechat/telegram-media`) and opens it with xdg-open when a
-graphical display is available; otherwise it prints the saved path. WeeChat
-itself cannot render images inline.
+graphical display is available; otherwise it prints the saved path. Existing
+downloads are reused on later `/tg view` calls. WeeChat itself cannot render
+images inline.
 
 Replies show the original message inline, for example:
 `#150 ↳#100 (you: "dinner at 8?") sure`. If the original was deleted or cannot
@@ -141,7 +142,6 @@ from telethon.tl.functions.channels import (
     CreateForumTopicRequest,
     DeleteChannelRequest,
     DeleteHistoryRequest as DeleteChannelHistoryRequest,
-    DeleteParticipantHistoryRequest,
     DeleteTopicHistoryRequest,
     EditBannedRequest,
     EditForumTopicRequest,
@@ -199,7 +199,7 @@ from telethon.tl.types import (
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.26"
+SCRIPT_VERSION = "0.28"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
@@ -1199,6 +1199,20 @@ async def delete_message(chat_key, message_id):
         post(notify, "delete failed: %s" % exc)
 
 
+def cached_attachment(directory):
+    try:
+        names = sorted(os.listdir(directory))
+    except OSError:
+        return None
+    for name in names:
+        if name.startswith("."):
+            continue
+        path = os.path.join(directory, name)
+        if os.path.isfile(path) and os.path.getsize(path) > 0:
+            return path
+    return None
+
+
 async def download_attachment(chat_key, message_id, media_dir, launch):
     chat_id = base_chat_id(chat_key)
     try:
@@ -1206,8 +1220,13 @@ async def download_attachment(chat_key, message_id, media_dir, launch):
         if message is None or not getattr(message, "media", None):
             post(notify, "message #%d has no attachment" % message_id)
             return
-        os.makedirs(media_dir, exist_ok=True)
-        path = await client.download_media(message, file=media_dir)
+        directory = os.path.join(
+            media_dir, "chat_%s" % chat_id, "message_%s" % message_id
+        )
+        os.makedirs(directory, exist_ok=True)
+        path = cached_attachment(directory)
+        if path is None:
+            path = await client.download_media(message, file=directory)
         if not path:
             post(notify, "download failed for message #%d" % message_id)
             return
@@ -3581,42 +3600,31 @@ async def delete_own_channel_messages(entity, chat_id, title, buffer):
         forget_chat_cached_messages(ident)
         post(notify, "deleted all channel posts in %s" % title, buffer)
         return
-    batches = 0
     try:
-        while True:
-            result = await client(
-                DeleteParticipantHistoryRequest(
-                    channel=channel,
-                    participant=InputUserSelf(),
-                )
+        me = await client.get_me()
+        message_ids = []
+        async for message in client.iter_messages(ident, from_user=me):
+            message_id = getattr(message, "id", None)
+            if message_id is not None:
+                message_ids.append(message_id)
+        for start in range(0, len(message_ids), 100):
+            await client.delete_messages(
+                ident, message_ids[start:start + 100], revoke=True
             )
-            batches += 1
-            offset = int(getattr(result, "offset", 0) or 0)
-            if offset <= 0:
-                break
-            if batches >= 1000:
-                post(
-                    notify,
-                    "server still reports remaining messages in %s "
-                    "after %d batches" % (title, batches),
-                    buffer,
-                )
-                return
     except errors.ChatAdminRequiredError:
         post(
             notify,
-            "admin rights required to delete your messages in %s" % title,
+            "cannot delete your messages in %s: admin rights required" % title,
             buffer,
         )
         return
     except errors.ChannelPrivateError:
         post(notify, "not a member of %s" % title, buffer)
         return
-    except errors.ParticipantIdInvalidError:
+    except errors.MessageDeleteForbiddenError:
         post(
             notify,
-            "cannot delete your messages in %s "
-            "(not supported for this chat)" % title,
+            "cannot delete some of your messages in %s" % title,
             buffer,
         )
         return
@@ -5859,8 +5867,9 @@ def init():
         "delete_group: delete group/channel for everyone (owner only; id/title)\n"
         "delete_mine: delete all messages you sent in a supergroup/forum\n"
         "  optional id/title, or no arg for current buffer; /tg delete all is a\n"
-        "  shortcut for current buffer; needs admin/delete rights; in a broadcast\n"
-        "  channel deletes all channel posts; basic groups are not supported\n"
+        "  shortcut for current buffer; works without admin rights; in a broadcast\n"
+        "  channel deletes all channel posts (admin required); basic groups are\n"
+        "  not supported\n"
         "kick: remove a member from current group/channel\n"
         "ban: ban a member; mute: restrict sending; optional duration (30s/10m/2h/7d)\n"
         "  default is permanent; unban/unmute clear restrictions\n"
@@ -5878,6 +5887,7 @@ def init():
         "file: send local file (images as photos, other files as documents)\n"
         "view: download attachment of message #id and open it; get/download: save only\n"
         "  downloads use plugin option plugins.var.python.telegram.media_dir\n"
+        "  previously downloaded attachments are reused\n"
         "read receipts: sent messages show [read up to #id] when the other side reads them\n"
         "history: Page Up at the top of a chat/topic buffer loads older messages\n"
         "status: show connection status; reconnect: disconnect and reconnect",
