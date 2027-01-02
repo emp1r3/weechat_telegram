@@ -58,8 +58,8 @@ the Telegram message id (#123) used by /tg reply, /tg delete and /tg view;
 with or without the leading '#'.
 
 `/tg group` creates a basic group, supergroup (default), forum supergroup, or
-broadcast channel; quote titles containing spaces and list initial members as
-@usernames, phone numbers, or ids.
+broadcast channel; quote titles containing spaces. Initial members are optional
+(@usernames, phone numbers, or ids); without them the group has only you.
 
 Forum "subchannels" are Telegram topics. Use `/tg topic` from a forum parent
 or topic buffer to create, rename, or delete topics.
@@ -199,7 +199,7 @@ from telethon.tl.types import (
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.28"
+SCRIPT_VERSION = "0.29"
 SCRIPT_LICENSE = "MIT"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
@@ -2835,14 +2835,6 @@ async def create_group(kind, title, member_targets, buffer):
     if users is None:
         post(notify, "group not created: member lookup failed", buffer)
         return
-    if kind == "basic" and not users:
-        post(
-            notify,
-            'basic group needs at least one member: '
-            '/tg group basic "Title" @user',
-            buffer,
-        )
-        return
     before_ids = set(worker_chat_titles)
     try:
         if kind == "basic":
@@ -2878,8 +2870,8 @@ async def create_group(kind, title, member_targets, buffer):
     except (errors.UsersTooFewError, errors.ParticipantsTooFewError):
         post(
             notify,
-            'basic group needs at least one member: '
-            '/tg group basic "Title" @user',
+            "Telegram rejected creating an empty basic group; add a member "
+            'or create a supergroup with /tg group "Title"',
             buffer,
         )
         return
@@ -5854,7 +5846,7 @@ def init():
         "  shows name, usernames, id, phone, and role/flags (owner/admin/bot/etc)\n"
         "  usage: /tg members [@username|invite-link|id]\n"
         "group: create group/channel: basic, super (default), forum, channel\n"
-        "  quote titles with spaces; add initial members as @username/phone/id\n"
+        "  quote titles with spaces; members are optional (@username/phone/id)\n"
         "  usage: /tg group [basic|super|forum|channel] \"<title>\" [@member...]\n"
         "topic: manage topics in a forum group\n"
         "  create <title>; rename [topic-id] <new title>; delete [topic-id|title]\n"

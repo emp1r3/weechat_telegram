@@ -184,8 +184,9 @@ verified, deleted and me. Listing members may require admin rights on some
 channels.
 `/tg group [basic|super|forum|channel] "<title>" [@member...]` creates a basic
 group, supergroup (default), forum supergroup or broadcast channel. Quote
-titles containing spaces; initial members can be `@username`, phone number or
-user id. `/tg join <invite-link|@username>` joins a channel or group and
+titles containing spaces. Initial members are optional; without them the group
+has only you. Members can be `@username`, phone number or user id.
+`/tg join <invite-link|@username>` joins a channel or group and
 refreshes `/tg list`. `/tg dm <@username|+phone|id>` opens a private chat
 buffer with a user (loading recent history); add a message to send it
 immediately.
