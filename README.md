@@ -70,6 +70,24 @@ Use either the manual link or the autoload link. Unload or reload with
 
 Or set the `phone` option above and use `/tg login` without an argument.
 
+## Chats
+
+```text
+/tg list [filter]
+/tg open <id|title>
+```
+
+`/tg list` lists chats and forum topics. Without `[filter]` it shows every
+loaded chat; with `[filter]` it shows only chats whose title contains the
+filter text or whose id matches it exactly.
+
+`/tg open` opens a chat by its numeric `id` or its `title`. A title can be part
+of the chat name (for example `/tg open Alice`); exact matches are preferred.
+Forum topics use ids like `<group-id>/<topic-id>`. If several chats match, the
+matching ids are shown so you can open the right one.
+
+Press Tab after `/tg list` or `/tg open` to complete chat titles and ids.
+
 ## Usage
 
 ```text
