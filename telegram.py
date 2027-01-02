@@ -226,6 +226,7 @@ from telethon.tl.types import (
     InputUserSelf,
     MessageActionTopicCreate,
     MessageActionTopicEdit,
+    PeerChannel,
     PeerUser,
     User,
     UserStatusEmpty,
@@ -239,8 +240,8 @@ from telethon.tl.types import (
 
 SCRIPT_NAME = "telegram"
 SCRIPT_AUTHOR = "anon"
-SCRIPT_VERSION = "0.32"
-SCRIPT_LICENSE = "MIT"
+SCRIPT_VERSION = "0.33"
+SCRIPT_LICENSE = "GPL3"
 SCRIPT_DESC = "Minimal Telegram user client (Telethon)"
 
 DEFAULTS = {
@@ -1690,6 +1691,37 @@ def format_user_status(status):
     return type(status).__name__
 
 
+def format_personal_channel(channel, channel_id=None):
+    if channel is None:
+        if channel_id:
+            return "Personal channel id: %s" % channel_id
+        return "Personal channel: none"
+    title = getattr(channel, "title", None) or entity_name(channel)
+    username = entity_username(channel)
+    ident = getattr(channel, "id", None)
+    if ident is None:
+        ident = channel_id
+    if username:
+        label = "@" + username
+        if title and title.lower() != username.lower():
+            label += " (%s)" % title
+    else:
+        label = title or "?"
+    if ident is not None:
+        label += " [id: %s]" % ident
+    return "Personal channel: " + label
+
+
+def personal_channel_id(full, user=None):
+    for source in (full, user):
+        if source is None:
+            continue
+        channel_id = getattr(source, "personal_channel_id", None)
+        if channel_id:
+            return channel_id
+    return None
+
+
 def format_user_info(
     user,
     full,
@@ -1698,6 +1730,8 @@ def format_user_info(
     full_error=None,
     common_error=None,
     heading=None,
+    personal_channel=None,
+    personal_channel_id=None,
 ):
     requested = username or entity_username(user)
     if heading:
@@ -1844,9 +1878,10 @@ def format_user_info(
         full_common = getattr(full, "common_chats_count", None)
         if full_common is not None:
             common_count = full_common
-        channel_id = getattr(full, "personal_channel_id", None)
-        if channel_id:
-            lines.append("Personal channel id: %s" % channel_id)
+        channel_id = personal_channel_id or getattr(
+            full, "personal_channel_id", None
+        ) or getattr(user, "personal_channel_id", None)
+        lines.append(format_personal_channel(personal_channel, channel_id))
         gifts = getattr(full, "stargifts_count", None)
         if gifts:
             lines.append("Star gifts: %s" % gifts)
@@ -2289,11 +2324,13 @@ async def lookup_user(username, buffer):
     user = entity
     full = None
     full_error = None
+    result = None
     try:
         result = await client(GetFullUserRequest(user))
         full = getattr(result, "full_user", result)
     except Exception as exc:
         full_error = str(exc)
+    channel, channel_id = await resolve_personal_channel(result, full, user)
     common_chats = None
     common_error = None
     try:
@@ -2310,6 +2347,8 @@ async def lookup_user(username, buffer):
             username=username,
             full_error=full_error,
             common_error=common_error,
+            personal_channel=channel,
+            personal_channel_id=channel_id,
         ),
     )
 
@@ -2349,13 +2388,21 @@ async def view_user_media(
         post(notify, "profile media download failed: %s" % exc, buffer)
 
 
-def format_own_profile(user, full, full_error=None):
+def format_own_profile(
+    user,
+    full,
+    full_error=None,
+    personal_channel=None,
+    personal_channel_id=None,
+):
     return format_user_info(
         user,
         full,
         None,
         heading="My profile:",
         full_error=full_error,
+        personal_channel=personal_channel,
+        personal_channel_id=personal_channel_id,
     )
 
 
@@ -2391,6 +2438,7 @@ async def fetch_own_profile():
         raise RuntimeError("not logged in")
     full = None
     full_error = None
+    result = None
     try:
         result = await client(GetFullUserRequest(InputUserSelf()))
         full = getattr(result, "full_user", result)
@@ -2398,12 +2446,70 @@ async def fetch_own_profile():
         raise
     except Exception as exc:
         full_error = str(exc)
-    return me, full, full_error
+    return me, full, full_error, result
+
+
+def channel_matches_id(channel, channel_id):
+    entity_id = getattr(channel, "id", None)
+    if entity_id is None or channel_id is None:
+        return False
+    if entity_id == channel_id:
+        return True
+    try:
+        if utils.get_peer_id(channel) == channel_id:
+            return True
+    except Exception:
+        pass
+    try:
+        resolved, _kind = utils.resolve_id(channel_id)
+        if resolved == entity_id:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+async def resolve_personal_channel(result, full, user=None):
+    channel_id = personal_channel_id(full, user)
+    if not channel_id:
+        return None, None
+    candidates = [
+        chat for chat in update_chats_from_result(result)
+        if not isinstance(chat, User)
+    ]
+    if not candidates:
+        candidates = [
+            entity for entity in list(worker_entities.values())
+            if not isinstance(entity, User)
+        ]
+    for chat in candidates:
+        if channel_matches_id(chat, channel_id):
+            return chat, channel_id
+    targets = [channel_id]
+    try:
+        raw_id, _kind = utils.resolve_id(channel_id)
+        marked = utils.get_peer_id(PeerChannel(raw_id))
+        if marked not in targets:
+            targets.append(marked)
+    except Exception:
+        pass
+    for target in targets:
+        try:
+            entity = await client.get_entity(target)
+        except Exception:
+            continue
+        if (
+            entity is not None
+            and not isinstance(entity, User)
+            and channel_matches_id(entity, channel_id)
+        ):
+            return entity, channel_id
+    return None, channel_id
 
 
 async def publish_own_profile(buffer, action=None):
     try:
-        me, full, full_error = await fetch_own_profile()
+        me, full, full_error, result = await fetch_own_profile()
     except errors.FloodWaitError as exc:
         post(notify, "flood wait: retry in %d seconds" % exc.seconds, buffer)
         return
@@ -2411,13 +2517,20 @@ async def publish_own_profile(buffer, action=None):
         prefix = (action + "; ") if action else ""
         post(notify, "%sprofile refresh failed: %s" % (prefix, exc), buffer)
         return
+    channel, channel_id = await resolve_personal_channel(result, full, me)
     cache_put_user(getattr(me, "id", None), me)
     if action:
         post(notify, action, buffer)
     post(
         show_user_info,
         buffer,
-        format_own_profile(me, full, full_error=full_error),
+        format_own_profile(
+            me,
+            full,
+            full_error=full_error,
+            personal_channel=channel,
+            personal_channel_id=channel_id,
+        ),
     )
 
 
@@ -2517,7 +2630,7 @@ async def update_own_personal_channel(target, buffer):
 
 async def update_own_name(first_name, last_name, buffer):
     try:
-        me, full, _full_error = await fetch_own_profile()
+        me, full, _full_error, _result = await fetch_own_profile()
         current_last = getattr(me, "last_name", None) or ""
         value_last = current_last if last_name is None else last_name
         kwargs = {"first_name": first_name, "last_name": value_last}
@@ -2532,7 +2645,7 @@ async def update_own_name(first_name, last_name, buffer):
 
 async def update_own_bio(about, buffer):
     try:
-        me, _full, _full_error = await fetch_own_profile()
+        me, _full, _full_error, _result = await fetch_own_profile()
         await client(
             UpdateProfileRequest(
                 first_name=getattr(me, "first_name", None) or "",
@@ -2601,7 +2714,7 @@ async def upload_own_photo(path, buffer):
 
 async def delete_own_photo(buffer):
     try:
-        _me, full, _full_error = await fetch_own_profile()
+        _me, full, _full_error, _result = await fetch_own_profile()
         photo = (
             getattr(full, "profile_photo", None)
             if full is not None

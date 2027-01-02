@@ -164,16 +164,17 @@ Type in a Telegram buffer to send a message. Press Page Up at the top of a
 chat or topic buffer to load older messages; the `history` plugin option sets
 the page size (default 20). `/tg file` sends images as photos
 and all other files as documents. `/tg user <@username|+phone|id>` looks up a
-user's profile, all usernames, groups in common, and available location/country
-data. Users without a public username can be looked up by phone number or
-numeric user id. Add `photo` to download and open the current profile photo, or
-`media` to download and open all profile photos (saved under `media_dir`).
-Senders without a public username are shown in messages as `Name (id: 123)` so
-their numeric id can be copied for `/tg user <id>`.
+user's profile, all usernames, groups in common, personal channel (when set),
+and available location/country data. Users without a public username can be
+looked up by phone number or numeric user id. Add `photo` to download and open
+the current profile photo, or `media` to download and open all profile photos
+(saved under `media_dir`). Senders without a public username are shown in
+messages as `Name (id: 123)` so their numeric id can be copied for
+`/tg user <id>`.
 
 `/tg me` shows your own profile (same detailed fields as `/tg user`, including
-your usernames, bio, birthday and profile photo status). `/tg me photo` or
-`/tg me media` downloads your current or all profile photos.
+your usernames, bio, birthday, personal channel and profile photo status).
+`/tg me photo` or `/tg me media` downloads your current or all profile photos.
 
 Your profile can be changed from WeeChat with these commands (the shortcuts
 are equivalent to `/tg profile ...`):
@@ -188,7 +189,8 @@ are equivalent to `/tg profile ...`):
 - `/tg profile birthday <YYYY-MM-DD|MM-DD|off>` sets or clears your birthday.
 - `/tg profile channel <@username|id|off>` sets the broadcast channel shown on
   your Telegram profile, or removes it with `off`. The channel must be a
-  broadcast channel you own/administer.
+  broadcast channel you own/administer. `/tg profile` and `/tg user` show the
+  linked channel's username/title and id when one is set.
 - `/tg profile` without arguments shows your profile, as does `/tg me`.
 
 `/tg channel|info <@username|invite-link|id>` shows channel or group
@@ -291,6 +293,11 @@ tagged.
 - [WeeChat documentation](https://weechat.org/doc/)
 - [Telethon documentation](https://docs.telethon.dev/)
 - [Telegram API credentials](https://my.telegram.org/apps)
+
+## License
+
+This project is licensed under the GNU General Public License v3.0. See
+[LICENSE](LICENSE).
 
 ## Credits and disclaimer
 
